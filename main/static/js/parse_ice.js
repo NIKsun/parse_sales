@@ -59,10 +59,170 @@ $(document).ready(function() {
             }
         },
     ]
-});
+  });
 
-function step(item){
-    console.log(item);
+  const STATUS_LABELS = {
+    idle: 'Ожидание',
+    running: 'Выполняется',
+    completed: 'Завершено',
+    blocked: 'Ограничено WAF',
+    cancelled: 'Остановлено',
+    error: 'Ошибка',
+  };
+
+  let pollTimer = null;
+  let seenJobItemUrls = new Set();
+
+  function collectInitialTableUrls() {
+    const urls = new Set();
+    $('#table-ice td[data-id_purchase]').each(function() {
+      const url = $(this).attr('data-id_purchase');
+      if (url) {
+        urls.add(url);
+      }
+    });
+    return urls;
+  }
+
+  seenJobItemUrls = collectInitialTableUrls();
+
+  function formatDuration(seconds) {
+    if (seconds === null || seconds === undefined) {
+      return '';
+    }
+    const sec = Math.max(0, Math.round(seconds));
+    if (sec < 60) {
+      return sec + ' с';
+    }
+    const mins = Math.floor(sec / 60);
+    const remSec = sec % 60;
+    if (mins < 60) {
+      return remSec > 0 ? (mins + ' мин ' + remSec + ' с') : (mins + ' мин');
+    }
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return hours + ' ч ' + (remMins > 0 ? (remMins + ' мин') : '');
+  }
+
+  function renderJobState(job) {
+    if (!job) {
+      return;
+    }
+
+    const isRunning = Boolean(job.is_running);
+    const status = job.status || 'idle';
+
+    $('#ice-status-badge')
+      .removeClass('ice-badge-idle ice-badge-running ice-badge-completed ice-badge-blocked ice-badge-cancelled ice-badge-error')
+      .addClass('ice-badge-' + status)
+      .text(STATUS_LABELS[status] || status);
+
+    if (job.proxy_enabled) {
+      $('#ice-proxy-badge').show();
+    } else {
+      $('#ice-proxy-badge').hide();
+    }
+
+    $('#ice-btn-start').prop('disabled', isRunning);
+    $('#ice-btn-cancel').prop('disabled', !isRunning);
+
+    const $progressBar = $('#ice-progress-bar');
+    if (isRunning) {
+      $progressBar.addClass('ice-progress-running');
+    } else {
+      $progressBar.removeClass('ice-progress-running');
+    }
+
+    const hasProgress = isRunning || status === 'completed' || status === 'blocked' || status === 'cancelled' || status === 'error';
+    if (hasProgress) {
+      $('#ice-progress-wrap').show();
+      const pct = Math.max(0, Math.min(100, Number(job.progress_percent || 0)));
+      $progressBar.css('width', pct + '%');
+      $('#ice-progress-pct').text(pct.toFixed(1).replace(/\.0$/, '') + '%');
+
+      const kwPart = job.total_keywords
+        ? ('Ключевые слова: ' + (job.completed_keywords || 0) + '/' + job.total_keywords + ' · ')
+        : '';
+      const savedPart = 'Новых сохранено: ' + (job.new_saved_items || 0);
+      $('#ice-stage-text').text(kwPart + (job.stage || '') + ' · ' + savedPart);
+
+      const etaParts = [];
+      if (isRunning) {
+        etaParts.push('Прошло: ' + formatDuration(job.elapsed_seconds || 0));
+        if (job.eta_seconds !== null && job.eta_seconds !== undefined) {
+          etaParts.push('Осталось ~' + formatDuration(job.eta_seconds));
+        }
+      } else if (job.elapsed_seconds !== null && job.elapsed_seconds !== undefined) {
+        etaParts.push('Длительность: ' + formatDuration(job.elapsed_seconds));
+      }
+      $('#ice-eta-text').text(etaParts.join(' · '));
+    } else {
+      $('#ice-progress-wrap').hide();
+    }
+
+    const msg = job.error || job.warning;
+    if (msg) {
+      $('#ice-warning-box')
+        .css({
+          background: job.error ? '#fef2f2' : '#fffbeb',
+          borderColor: job.error ? '#ef4444' : '#f59e0b',
+          color: job.error ? '#991b1b' : '#92400e',
+        })
+        .text(msg)
+        .show();
+    } else {
+      $('#ice-warning-box').hide().text('');
+    }
+
+    if (Array.isArray(job.items) && job.items.length > 0) {
+      let added = false;
+      const tableIce = $('#table-ice').DataTable();
+      job.items.forEach(function(item) {
+        if (!item || !item.url || seenJobItemUrls.has(item.url)) {
+          return;
+        }
+        seenJobItemUrls.add(item.url);
+        const row = step(item);
+        tableIce.row.add(row);
+        added = true;
+      });
+      if (added) {
+        tableIce.draw(false);
+      }
+    }
+
+    if (isRunning) {
+      ensurePolling();
+    } else {
+      stopPolling();
+    }
+  }
+
+  function pollStatusOnce() {
+    $.ajax({
+      url: '/status_ice/',
+      type: 'GET',
+      dataType: 'json',
+      success: function(job) {
+        renderJobState(job);
+      }
+    });
+  }
+
+  function ensurePolling() {
+    if (pollTimer === null) {
+      pollTimer = setInterval(pollStatusOnce, 2000);
+    }
+  }
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function step(item){
     let row = document.createElement('tr');
 
     let nameCompanyCell = document.createElement('td');
@@ -96,10 +256,9 @@ function step(item){
     row.appendChild(locationCell);
 
     return row;
+  }
 
-}
-
-function completeFunction(id_list){
+  function completeFunction(id_list){
    $.ajax({
         url: "/complete_ice/",
         type: "POST",
@@ -110,16 +269,18 @@ function completeFunction(id_list){
         success: function(response) {
             let tableIce = $('#table-ice').DataTable();
             tableIce.clear();
-            response.parser_ice.forEach(function(item) {row = step(item);
-
+            seenJobItemUrls = new Set();
+            response.parser_ice.forEach(function(item) {
+                let row = step(item);
+                seenJobItemUrls.add(item.url);
                 tableIce.row.add(row);
             });
             tableIce.draw();
         }
     });
-}
+  }
 
-function deleteAllFunction() {
+  function deleteAllFunction() {
     $.ajax({
         url: "/delete_all_ice/",
         type: "GET",
@@ -127,36 +288,48 @@ function deleteAllFunction() {
         success: function(response) {
             let tableIce = $('#table-ice').DataTable();
             tableIce.clear();
+            seenJobItemUrls = new Set();
             tableIce.draw();
         }
     });
-}
+  }
 
-
-function start(){
+  function start(){
     $.ajax({
         url: "/data_ice/",
         type: "POST",
         dataType: "json",
         success: function(response) {
-            console.log(response);
-            if (response.warning) {
-                alert(response.warning);
+            if (response.job) {
+                renderJobState(response.job);
             }
-            let tableIce = $('#table-ice').DataTable();
-            tableIce.clear();
-            response.parser_ice.forEach(function(item) {
-
-                row = step(item);
-
-                tableIce.row.add(row);
-            });
-            tableIce.draw();
+        },
+        error: function(xhr) {
+            const resp = xhr.responseJSON;
+            if (resp && resp.error) {
+                $('#ice-warning-box')
+                  .css({background: '#fef2f2', borderColor: '#ef4444', color: '#991b1b'})
+                  .text(resp.error)
+                  .show();
+            }
         }
     });
-}
+  }
 
-function completeFunctionAll(){
+  function cancelIceJob(){
+    $.ajax({
+        url: "/cancel_ice/",
+        type: "POST",
+        dataType: "json",
+        success: function(response) {
+            if (response.job) {
+                renderJobState(response.job);
+            }
+        }
+    });
+  }
+
+  function completeFunctionAll(){
     $.ajax({
         url: "/complete_all_ice/",
         type: "GET",
@@ -164,9 +337,21 @@ function completeFunctionAll(){
         success: function(response) {
             let tableIce = $('#table-ice').DataTable();
             tableIce.clear();
+            seenJobItemUrls = new Set();
             tableIce.draw();
         }
     });
-}
+  }
+
+  $('#ice-btn-start').on('click', function() {
+    start();
+  });
+
+  $('#ice-btn-cancel').on('click', function() {
+    cancelIceJob();
+  });
+
+  // При открытии или перезагрузке страницы сразу проверяем, не идёт ли уже фоновая задача
+  pollStatusOnce();
 
 });

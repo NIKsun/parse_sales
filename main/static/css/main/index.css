@@ -102,3 +102,190 @@ ul {
   width: 120px;
   height: 60px;
 }
+
+/* IceTrade background job progress panel */
+.ice-panel {
+  border: 1px solid #cfd8dc;
+  border-radius: 6px;
+  background: #f8fafc;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  font-family: sans-serif;
+  color: #222;
+}
+
+.ice-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ice-panel-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ice-panel-title {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.ice-badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ice-badge-idle {
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.ice-badge-running {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.ice-badge-completed {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.ice-badge-blocked {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.ice-badge-cancelled {
+  background: #e5e7eb;
+  color: #374151;
+}
+
+.ice-badge-error {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.ice-badge-proxy {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+
+.ice-panel-controls {
+  display: flex;
+  gap: 8px;
+}
+
+.ice-btn {
+  padding: 6px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: opacity 0.2s, background-color 0.2s;
+}
+
+.ice-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ice-btn-start {
+  background: #2563eb;
+  color: #fff;
+}
+
+.ice-btn-start:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.ice-btn-cancel {
+  background: #ef4444;
+  color: #fff;
+}
+
+.ice-btn-cancel:hover:not(:disabled) {
+  background: #dc2626;
+}
+
+.ice-progress-wrap {
+  margin-top: 12px;
+}
+
+.ice-progress-track {
+  position: relative;
+  width: 100%;
+  height: 22px;
+  background: #e2e8f0;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.ice-progress-bar {
+  height: 100%;
+  background: #2563eb;
+  transition: width 0.4s ease;
+}
+
+.ice-progress-bar.ice-progress-running {
+  background-image: linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.2) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.2) 50%,
+    rgba(255, 255, 255, 0.2) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 24px 24px;
+  animation: ice-progress-stripes 1.2s linear infinite;
+}
+
+@keyframes ice-progress-stripes {
+  from {
+    background-position: 24px 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
+.ice-progress-pct {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #111827;
+  text-shadow: 0 0 3px rgba(255, 255, 255, 0.85);
+}
+
+.ice-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+  font-size: 13px;
+  color: #475569;
+  flex-wrap: wrap;
+}
+
+.ice-warning-box {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+  font-size: 13px;
+}

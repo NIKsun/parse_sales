@@ -87,7 +87,20 @@ cp main/parsers/keywords.example.txt main/parsers/keywords.txt
 
 Then edit `main/parsers/keywords.txt` with the keywords you want to track.
 
-### 4. Configure environment variables (optional, for AI classification)
+### 4. Configure environment variables (optional)
+
+Copy `.env.example` to `.env` if you want to configure a proxy or custom pacing for IceTrade:
+
+```bash
+cp .env.example .env
+```
+
+- `ICETRADE_PROXY` — optional HTTP/HTTPS proxy URL (e.g. `http://user:pass@host:port`).
+- `ICETRADE_TARGET_DURATION_MIN` — target duration of a background IceTrade scraping run in minutes (default `60`; set `0` for fast testing).
+- `ICETRADE_MIN_DELAY_SEC` / `ICETRADE_MAX_DELAY_SEC` — min/max pause bounds between requests (default `20` / `110`).
+- `ICETRADE_HEADLESS` — run browser headless (`true` by default).
+
+For Goszakupki AI classification (`main/ai_assistent/run_zaku.py`), also set:
 
 ```bash
 export REPLICATE_API_TOKEN="your-token-here"
@@ -108,7 +121,8 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 | Endpoint | Platform | Action |
 | --- | --- | --- |
 | `/` | All | Main dashboard with three tender tables |
-| `/data_butb/`, `/data_zaku/`, `/data_ice/` | BUTB / Goszakupki / IceTrade | Run scraper and import new tenders |
+| `/data_butb/`, `/data_zaku/`, `/data_ice/` | BUTB / Goszakupki / IceTrade | Run scraper and import new tenders (`data_ice` runs asynchronously in background) |
+| `/status_ice/`, `/cancel_ice/` | IceTrade | Poll background scraping progress/status or cancel the active IceTrade job |
 | `/complete_butb/`, `/complete_zaku/`, `/complete_ice/` | BUTB / Goszakupki / IceTrade | Archive selected tenders so they are skipped next time |
 | `/complete_all_zaku/`, `/complete_all_ice/` | Goszakupki / IceTrade | Archive all active tenders for the platform |
 | `/delete_butb/` | BUTB | Delete selected tenders from active table |
@@ -119,5 +133,5 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 ## Notes & Known Limitations
 
 - Designed for local use (`DEBUG = True`, SQLite, `ALLOWED_HOSTS = ['127.0.0.1']`). Before deploying publicly, move `SECRET_KEY` to an environment variable, set `DEBUG = False`, configure `ALLOWED_HOSTS`, and add authentication/CSRF protection to the action endpoints.
-- `main/parsers/ice/ice.py` launches Chromium with `headless=False` and includes request delays (`time.sleep`) to avoid rate limiting on `icetrade.by`.
+- `main/parsers/ice/ice.py` runs in a background thread using system Chrome/Edge (or Playwright Chromium) with anti-automation flags, `HeadlessChrome` header cleanup via CDP, adaptive ~1-hour pacing, incremental SQLite persistence, and optional `ICETRADE_PROXY` support to avoid HosterGuard WAF IP bans.
 - `ai_start_butb` is currently a stub (`pass`) and `main/ai_assistent/run_butb.py` contains a benchmark loop rather than an active model call.

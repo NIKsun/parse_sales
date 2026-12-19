@@ -66,6 +66,31 @@ Main
 <br>
 <br>
 
+<div id="ice-panel" class="ice-panel">
+    <div class="ice-panel-header">
+        <div class="ice-panel-title-group">
+            <span class="ice-panel-title">IceTrade</span>
+            <span id="ice-proxy-badge" class="ice-badge ice-badge-proxy" style="display: none;">Прокси</span>
+            <span id="ice-status-badge" class="ice-badge ice-badge-idle">Ожидание</span>
+        </div>
+        <div class="ice-panel-controls">
+            <button type="button" id="ice-btn-start" class="ice-btn ice-btn-start">Старт</button>
+            <button type="button" id="ice-btn-cancel" class="ice-btn ice-btn-cancel" disabled>Стоп</button>
+        </div>
+    </div>
+    <div id="ice-progress-wrap" class="ice-progress-wrap" style="display: none;">
+        <div class="ice-progress-track">
+            <div id="ice-progress-bar" class="ice-progress-bar" style="width: 0%;"></div>
+            <span id="ice-progress-pct" class="ice-progress-pct">0%</span>
+        </div>
+        <div class="ice-progress-meta">
+            <span id="ice-stage-text"></span>
+            <span id="ice-eta-text"></span>
+        </div>
+    </div>
+    <div id="ice-warning-box" class="ice-warning-box" style="display: none;"></div>
+</div>
+
 <table id="table-ice">
     {% for item in parser_ice %}
     <tr>

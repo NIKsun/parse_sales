@@ -301,48 +301,45 @@ def ai_start_zaku(request):
 
 @csrf_exempt
 def form_data_ice(request):
-    """Функция для парсинга данных с сайта icetrade."""
-    result = ice.run_program()  # Изменил на run_program(), так как в дебаге у вас было run_program()
-    parser_ice_for_json = []
-
-    for item in result:
-
-        if ParserIceDelete.objects.filter(url=item['url_purchase']).exists():
-            continue
-
-        if ParserIce.objects.filter(url=item['url_purchase']).exists():
-            continue
-
-        ParserIce.objects.create(
-            keyword=item['keyword'],
-            url=item['url_purchase'],
-            name_company=item['name_company'],
-            payer_number=item['payer_number'],
-            main_name_purchase=item['main_name_purchase'],
-            name_purchase=item['name_purchase'],
-            price=item['price'],
-            location=item['location'],
-            forecast='Нету',
+    """Запускает фоновый парсинг данных с сайта icetrade.by."""
+    try:
+        started, job = ice.start_background_job()
+    except ValueError as e:
+        return JsonResponse(
+            {
+                'started': False,
+                'error': str(e),
+                'job': ice.get_job_status(),
+            },
+            status=400,
+            safe=False,
         )
 
-        parser_ice_for_json.append({
-            'keyword': item['keyword'],
-            'url': item['url_purchase'],
-            'name_company': item['name_company'],
-            'payer_number': item['payer_number'],
-            'main_name_purchase': item['main_name_purchase'],
-            'name_purchase': item['name_purchase'],
-            'price': item['price'],
-            'location': item['location'],
-            'forecast': 'Нету',
-        })
+    return JsonResponse(
+        {
+            'started': started,
+            'job': job,
+        },
+        safe=False,
+    )
 
-    context = {
-        'parser_ice': parser_ice_for_json,
-        'warning': ice.last_run_warning,
-    }
 
-    return JsonResponse(context, safe=False)
+def status_ice(request):
+    """Возвращает текущий статус и прогресс фонового парсинга IceTrade."""
+    return JsonResponse(ice.get_job_status(), safe=False)
+
+
+@csrf_exempt
+def cancel_ice(request):
+    """Останавливает текущую фоновую задачу IceTrade."""
+    cancelled, job = ice.cancel_background_job()
+    return JsonResponse(
+        {
+            'cancelled': cancelled,
+            'job': job,
+        },
+        safe=False,
+    )
 
 
 def delete_all_ice(request):
