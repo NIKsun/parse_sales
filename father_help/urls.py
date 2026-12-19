@@ -18,9 +18,12 @@ from django.contrib import admin
 from django.urls import path, include
 
 from father_help.logging_setup import download_logs
+from father_help.self_update import update_start, update_status
 
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('logs/download/', download_logs, name='download_logs'),
+    path('update/', update_start, name='update_start'),
+    path('update/status/', update_status, name='update_status'),
     path('', include('main.urls'))
 ]
