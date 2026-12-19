@@ -20,6 +20,32 @@ BLOCK_RETRY_DELAYS = (120, 300)
 DEFAULT_TARGET_DURATION_MIN = 60.0
 DEFAULT_MIN_DELAY_SEC = 20.0
 DEFAULT_MAX_DELAY_SEC = 110.0
+DEFAULT_SEARCH_MODE = 'local'
+DEFAULT_MAX_LOCAL_PAGES = 15
+VALID_SEARCH_MODES = ('local', 'server')
+
+# Русские окончания для локального сопоставления ключевых слов по словоформам
+RU_INFLECTION_ENDINGS = tuple(
+    sorted(
+        {
+            'иями', 'ями', 'ами', 'ого', 'его', 'ому', 'ему', 'ыми', 'ими',
+            'ать', 'ять', 'ить', 'ия', 'ие', 'ий', 'ию', 'ией', 'иях', 'ии', 'иям',
+            'ая', 'яя', 'ое', 'ее', 'ые', 'ых', 'их', 'ой', 'ый', 'ую', 'юю',
+            'ов', 'ев', 'ей', 'ам', 'ям', 'ах', 'ях', 'ом', 'ем', 'им', 'ым',
+            'а', 'я', 'у', 'ю', 'ы', 'и', 'е', 'о', 'ь',
+        },
+        key=len,
+        reverse=True,
+    )
+)
+RU_RELATIONAL_ADJ_ENDINGS = {
+    'ного', 'ное', 'ная', 'ной', 'ные', 'ных', 'ном', 'ным', 'ными', 'ную', 'ный',
+}
+RU_NON_DECLINING = {'пэвм', 'минипк', 'арм'}
+RU_COMPOUND_PREFIXES = (
+    'видео', 'аудио', 'мини', 'микро', 'мега', 'супер',
+    'моно', 'мульти', 'порт', 'интерактив', 'сенсор',
+)
 
 # Module-level attributes kept for backwards compatibility
 list_of_url_ice = []
@@ -88,12 +114,23 @@ def _get_ice_config() -> dict:
     headless_raw = os.environ.get('ICETRADE_HEADLESS', 'true').strip().lower()
     headless = headless_raw not in ('0', 'false', 'no', 'off')
 
+    search_mode_raw = os.environ.get('ICETRADE_SEARCH_MODE', DEFAULT_SEARCH_MODE).strip().lower()
+    search_mode = search_mode_raw if search_mode_raw in VALID_SEARCH_MODES else DEFAULT_SEARCH_MODE
+
+    max_pages_raw = os.environ.get('ICETRADE_MAX_LOCAL_PAGES', str(DEFAULT_MAX_LOCAL_PAGES)).strip()
+    try:
+        max_local_pages = max(1, min(50, int(max_pages_raw)))
+    except ValueError:
+        max_local_pages = DEFAULT_MAX_LOCAL_PAGES
+
     return {
         'proxy_url': proxy_raw,
         'target_duration_min': target_duration_min,
         'min_delay_sec': min_delay_sec,
         'max_delay_sec': max_delay_sec,
         'headless': headless,
+        'search_mode': search_mode,
+        'max_local_pages': max_local_pages,
     }
 
 
@@ -226,6 +263,136 @@ def _parse_detail_html(html: str, link: str, keyword: str) -> dict | None:
         'location': date_purchase,
         'forecast': 'Нету',
     }
+
+
+def _build_local_listing_url(yesterday: str, today: str, page_num: int = 1, per_page: int = 100) -> str:
+    params = {
+        'search_text': '',
+        'created_from': yesterday,
+        'created_to': today,
+        'sort': 'num:desc',
+        'onPage': str(per_page),
+    }
+    if page_num > 1:
+        params['p'] = str(page_num)
+    return 'https://icetrade.by/search/auctions?' + urlencode(params)
+
+
+def _build_server_search_url(keyword: str, yesterday: str, today: str, per_page: int = 100) -> str:
+    return 'https://icetrade.by/search/auctions?' + urlencode({
+        'search_text': keyword,
+        'created_from': yesterday,
+        'created_to': today,
+        'sort': 'num:desc',
+        'onPage': str(per_page),
+    })
+
+
+def _extract_total_count(soup: BeautifulSoup) -> int | None:
+    """Извлекает общее число найденных закупок из блока .total (например, 'Всего: 843')."""
+    total_el = soup.select_one('.total')
+    if not total_el:
+        return None
+    m = re.search(r'(\d+)', total_el.get_text(' ', strip=True))
+    return int(m.group(1)) if m else None
+
+
+def _extract_listing_tenders(soup: BeautifulSoup) -> list[tuple[str, str]]:
+    """Возвращает список (full_url, title) из таблицы результатов поиска icetrade.by."""
+    table_link = soup.find('table', class_='auctions w100')
+    if not table_link:
+        return []
+
+    tenders: list[tuple[str, str]] = []
+    seen_in_page: set[str] = set()
+    for tr in table_link.select('tbody tr'):
+        for a in tr.select('a[href]'):
+            href = a['href']
+            if '/tenders/' not in href:
+                continue
+            full_url = href if href.startswith('http') else 'https://icetrade.by' + href
+            if full_url in seen_in_page:
+                continue
+            seen_in_page.add(full_url)
+            title = ' '.join(a.get_text(' ', strip=True).split())
+            tenders.append((full_url, title))
+            break
+    return tenders
+
+
+def _tokenize_ru(text: str) -> list[str]:
+    """Разбивает строку на токены в нижнем регистре с нормализацией ё->е."""
+    return re.findall(r'[а-яa-z0-9]+', text.lower().replace('ё', 'е'))
+
+
+def _stem_ru_token(token: str) -> tuple[str, bool]:
+    """Возвращает (основа_слова, допускать_окончания) для простого русского стемминга."""
+    if token in RU_NON_DECLINING or len(token) <= 3:
+        return token, False
+
+    for ending in RU_INFLECTION_ENDINGS:
+        if token.endswith(ending):
+            stem = token[: -len(ending)]
+            min_stem_len = 4 if ending == 'ь' else 3
+            if len(stem) >= min_stem_len:
+                return stem, True
+    return token, True
+
+
+def _token_matches_stem(candidate: str, stem: str, allow_inflection: bool) -> bool:
+    if candidate == stem:
+        return True
+    if not allow_inflection:
+        return False
+
+    if candidate.startswith(stem):
+        rem = candidate[len(stem):]
+        if rem == '' or rem in RU_INFLECTION_ENDINGS:
+            return True
+        if len(stem) >= 5 and rem in RU_RELATIONAL_ADJ_ENDINGS:
+            return True
+
+    # Составные слова вроде "видеомониторов" / "видеомонитор"
+    for prefix in RU_COMPOUND_PREFIXES:
+        if candidate.startswith(prefix):
+            stripped = candidate[len(prefix):]
+            if stripped.startswith(stem):
+                rem = stripped[len(stem):]
+                if rem == '' or rem in RU_INFLECTION_ENDINGS:
+                    return True
+
+    return False
+
+
+def _match_keyword_in_text(title: str, keyword: str) -> bool:
+    """Проверяет, подходит ли название закупки под ключевое слово с учётом русских словоформ."""
+    kw_tokens = _tokenize_ru(keyword)
+    if not kw_tokens:
+        return False
+
+    title_tokens = _tokenize_ru(title)
+    if not title_tokens:
+        return False
+
+    # Добавляем склейки соседних коротких токенов (например "мини-пк" -> "минипк")
+    candidates = list(title_tokens)
+    for idx in range(len(title_tokens) - 1):
+        if len(title_tokens[idx]) <= 5 and len(title_tokens[idx + 1]) <= 5:
+            candidates.append(title_tokens[idx] + title_tokens[idx + 1])
+
+    for kw_tok in kw_tokens:
+        stem, allow_inf = _stem_ru_token(kw_tok)
+        if not any(_token_matches_stem(cand, stem, allow_inf) for cand in candidates):
+            return False
+    return True
+
+
+def _match_keywords_locally(title: str, active_keywords: list[str]) -> str | None:
+    """Возвращает первое подходящее ключевое слово из списка или None."""
+    for kw in active_keywords:
+        if _match_keyword_in_text(title, kw):
+            return kw
+    return None
 
 
 def _get_existing_urls() -> set[str]:
@@ -363,10 +530,13 @@ class IceJobManager:
         return {
             'status': 'idle',
             'is_running': False,
+            'search_mode': cfg['search_mode'],
             'stage': 'Ожидание запуска',
             'current_keyword': '',
             'completed_keywords': 0,
             'total_keywords': 0,
+            'completed_pages': 0,
+            'total_pages': 0,
             'total_requests': 0,
             'processed_urls': 0,
             'found_items': 0,
@@ -417,6 +587,7 @@ class IceJobManager:
         today: str | None = None,
         search_keywords: list[str] | None = None,
         target_duration_min: float | None = None,
+        search_mode: str | None = None,
     ) -> tuple[bool, dict]:
         """Запускает парсинг IceTrade в фоновом потоке. Если уже запущен — возвращает текущий статус."""
         with self._lock:
@@ -434,20 +605,27 @@ class IceJobManager:
                 if target_duration_min is None
                 else max(0.0, float(target_duration_min))
             )
+            active_mode = (search_mode or cfg['search_mode']).strip().lower()
+            if active_mode not in VALID_SEARCH_MODES:
+                raise ValueError(f'Недопустимый режим поиска IceTrade: {search_mode!r}. Допустимо: local, server.')
             proxy_cfg = _parse_proxy_config(cfg['proxy_url'])
 
             self._cancel_event.clear()
             now_iso = datetime.now().isoformat(timespec='seconds')
             now_mono = time.monotonic()
             target_sec = active_duration * 60.0
+            mode_label = 'Локальный поиск' if active_mode == 'local' else 'Поиск на сервере'
 
             self._state = {
                 'status': 'running',
                 'is_running': True,
-                'stage': 'Запуск браузера и прогрев сессии icetrade.by...',
+                'search_mode': active_mode,
+                'stage': f'{mode_label}: запуск браузера и прогрев сессии icetrade.by...',
                 'current_keyword': '',
                 'completed_keywords': 0,
                 'total_keywords': 0,
+                'completed_pages': 0,
+                'total_pages': 0,
                 'total_requests': 0,
                 'processed_urls': 0,
                 'found_items': 0,
@@ -474,9 +652,11 @@ class IceJobManager:
                     'yesterday': yesterday,
                     'today': today,
                     'search_keywords': search_keywords,
+                    'search_mode': active_mode,
                     'target_duration_min': active_duration,
                     'min_delay_sec': cfg['min_delay_sec'],
                     'max_delay_sec': cfg['max_delay_sec'],
+                    'max_local_pages': cfg['max_local_pages'],
                     'headless': cfg['headless'],
                     'proxy_cfg': proxy_cfg,
                     'deadline': (now_mono + target_sec) if target_sec > 0 else None,
@@ -640,19 +820,430 @@ class IceJobManager:
 
         return 403, url, '', True, False
 
+    def _process_detail_links(
+        self,
+        page,
+        detail_queue: list[tuple[str, str, str]],
+        referer: str,
+        deadline: float | None,
+        min_delay_sec: float,
+        max_delay_sec: float,
+        fast_mode: bool,
+        results: list[dict],
+        progress_start: float,
+        progress_end: float,
+        extra_remaining_steps_fn=None,
+    ) -> str | None:
+        """Загружает карточки из detail_queue=[(link, keyword, referer_url), ...].
+        Возвращает None при успехе либо строку статуса ('cancelled' / 'blocked' / warning).
+        """
+        total_cards = len(detail_queue)
+        if total_cards == 0:
+            self._update(progress_percent=progress_end)
+            return None
+
+        for idx, (link, kw, item_referer) in enumerate(detail_queue):
+            if self._cancel_event.is_set():
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return 'cancelled'
+
+            extra_steps = extra_remaining_steps_fn() if extra_remaining_steps_fn else 0.0
+            remaining_steps = (total_cards - idx) + extra_steps
+            delay = _compute_step_delay(
+                deadline,
+                remaining_steps,
+                min_delay_sec,
+                max_delay_sec,
+                fast_mode,
+            )
+            if not self._sleep_with_countdown(
+                delay,
+                deadline,
+                f'«{kw}», карточка {idx + 1}/{total_cards}',
+            ):
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return 'cancelled'
+
+            frac = (idx + 0.5) / total_cards
+            with self._lock:
+                next_processed = self._state['processed_urls'] + 1
+            self._update(
+                current_keyword=kw,
+                stage=f'«{kw}»: загрузка карточки {idx + 1}/{total_cards}',
+                processed_urls=next_processed,
+                progress_percent=progress_start + frac * (progress_end - progress_start),
+                next_request_in=0,
+            )
+
+            d_status, _, d_html, d_blocked, d_cancelled = self._navigate_with_block_handling(
+                page,
+                link,
+                referer=item_referer or referer,
+                deadline=deadline,
+                fast_mode=fast_mode,
+            )
+            if d_cancelled:
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return 'cancelled'
+
+            if d_blocked:
+                warning = (
+                    f'IceTrade заблокировал переход по ссылке защитой HosterGuard (HTTP {d_status}). '
+                    f'Собрано и сохранено новых записей: {len(results)}.'
+                )
+                self._finalize('blocked', results, warning, warning=warning)
+                return 'blocked'
+
+            if d_status != 200:
+                print(f'[IceTrade] Карточка {link} вернула HTTP {d_status}, пропускаем.')
+                continue
+
+            item = _parse_detail_html(d_html, link, kw)
+            if item:
+                results.append(item)
+                saved = self._save_item_incrementally(item)
+                self._update(
+                    found_items=len(results),
+                    stage=(
+                        f'«{kw}»: найдена и сохранена закупка ({len(results)})'
+                        if saved
+                        else f'«{kw}»: обработана карточка {idx + 1}/{total_cards}'
+                    ),
+                )
+
+        self._update(progress_percent=progress_end)
+        return None
+
+    def _run_local_mode(
+        self,
+        page,
+        active_keywords: list[str],
+        yesterday: str,
+        today: str,
+        skip_urls: set[str],
+        seen_urls: set[str],
+        results: list[dict],
+        deadline: float | None,
+        min_delay_sec: float,
+        max_delay_sec: float,
+        max_local_pages: int,
+        fast_mode: bool,
+    ) -> bool:
+        """Локальный режим: загружает общий список (onPage=100) и фильтрует по keywords.txt в Python."""
+        per_page = 100
+        first_url = _build_local_listing_url(yesterday, today, page_num=1, per_page=per_page)
+        list_of_url_ice[:] = [first_url]
+
+        self._update(
+            total_keywords=len(active_keywords),
+            stage='Локальный поиск: загрузка списка закупок (стр. 1)...',
+            next_request_in=0,
+        )
+
+        status, final_url, html, blocked, cancelled = self._navigate_with_block_handling(
+            page,
+            first_url,
+            referer='https://icetrade.by/',
+            deadline=deadline,
+            fast_mode=fast_mode,
+        )
+        if cancelled:
+            self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+            return False
+        if blocked:
+            warning = (
+                f'IceTrade ограничил доступ защитой HosterGuard (HTTP {status}) на списке закупок. '
+                f'Собрано и сохранено новых записей: {len(results)}.'
+            )
+            self._finalize('blocked', results, warning, warning=warning)
+            return False
+
+        matched_queue: list[tuple[str, str, str]] = []
+        prev_url = first_url
+        total_tenders = 0
+        total_pages = 1
+
+        if status == 200:
+            soup = BeautifulSoup(html, 'html.parser')
+            total_count = _extract_total_count(soup)
+            page_tenders = _extract_listing_tenders(soup)
+            if total_count is not None:
+                total_tenders = total_count
+                total_pages = max(1, min(max_local_pages, math.ceil(total_count / per_page)))
+            else:
+                total_tenders = len(page_tenders)
+                total_pages = 1
+
+            self._update(
+                total_pages=total_pages,
+                completed_pages=1 if total_pages > 0 else 0,
+            )
+
+            for link, title in page_tenders:
+                if link in skip_urls or link in seen_urls:
+                    continue
+                matched_kw = _match_keywords_locally(title, active_keywords)
+                if matched_kw:
+                    seen_urls.add(link)
+                    matched_queue.append((link, matched_kw, first_url))
+
+        # Обрабатываем оставшиеся страницы списка (2..total_pages)
+        for page_num in range(2, total_pages + 1):
+            if self._cancel_event.is_set():
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return False
+
+            page_url = _build_local_listing_url(yesterday, today, page_num=page_num, per_page=per_page)
+            list_of_url_ice.append(page_url)
+
+            remaining_pages = total_pages - page_num + 1
+            est_cards_remaining = max(len(matched_queue), remaining_pages * 2)
+            delay = _compute_step_delay(
+                deadline,
+                remaining_pages + est_cards_remaining,
+                min_delay_sec,
+                max_delay_sec,
+                fast_mode,
+            )
+            if not self._sleep_with_countdown(
+                delay,
+                deadline,
+                f'Локальный поиск: список {page_num - 1}/{total_pages} (совпадений: {len(matched_queue)})',
+            ):
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return False
+
+            self._update(
+                stage=f'Локальный поиск: загрузка страницы {page_num}/{total_pages}',
+                next_request_in=0,
+            )
+
+            status, final_url, html, blocked, cancelled = self._navigate_with_block_handling(
+                page,
+                page_url,
+                referer=prev_url,
+                deadline=deadline,
+                fast_mode=fast_mode,
+            )
+            if cancelled:
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return False
+            if blocked:
+                warning = (
+                    f'IceTrade ограничил доступ защитой HosterGuard (HTTP {status}) на стр. {page_num}/{total_pages}. '
+                    f'Собрано и сохранено новых записей: {len(results)}.'
+                )
+                self._finalize('blocked', results, warning, warning=warning)
+                return False
+
+            prev_url = page_url
+            self._update(completed_pages=page_num)
+
+            if status != 200:
+                print(f'[IceTrade] Страница списка {page_num} вернула HTTP {status}, пропускаем.')
+                continue
+
+            soup = BeautifulSoup(html, 'html.parser')
+            for link, title in _extract_listing_tenders(soup):
+                if link in skip_urls or link in seen_urls:
+                    continue
+                matched_kw = _match_keywords_locally(title, active_keywords)
+                if matched_kw:
+                    seen_urls.add(link)
+                    matched_queue.append((link, matched_kw, page_url))
+
+            scan_pct = 1.0 + (page_num / max(total_pages, 1)) * 54.0
+            self._update(
+                progress_percent=scan_pct,
+                stage=(
+                    f'Локальный поиск: проверено страниц {page_num}/{total_pages}, '
+                    f'найдено совпадений: {len(matched_queue)}'
+                ),
+            )
+
+        self._update(
+            completed_pages=total_pages,
+            progress_percent=55.0,
+            stage=f'Список проверен ({total_pages} стр., совпадений: {len(matched_queue)}). Загрузка карточек...',
+        )
+
+        outcome = self._process_detail_links(
+            page=page,
+            detail_queue=matched_queue,
+            referer=prev_url,
+            deadline=deadline,
+            min_delay_sec=min_delay_sec,
+            max_delay_sec=max_delay_sec,
+            fast_mode=fast_mode,
+            results=results,
+            progress_start=55.0,
+            progress_end=99.0,
+        )
+        if outcome is not None:
+            return False
+
+        self._finalize(
+            'completed',
+            results,
+            f'Готово (локальный поиск): проверено {total_tenders} закупок ({total_pages} стр.), '
+            f'совпадений по ключам: {len(matched_queue)}, сохранено новых: {len(results)}.',
+        )
+        return True
+
+    def _run_server_mode(
+        self,
+        page,
+        active_keywords: list[str],
+        yesterday: str,
+        today: str,
+        skip_urls: set[str],
+        seen_urls: set[str],
+        results: list[dict],
+        deadline: float | None,
+        min_delay_sec: float,
+        max_delay_sec: float,
+        fast_mode: bool,
+    ) -> bool:
+        """Серверный режим: ищет каждое ключевое слово через встроенный поиск icetrade.by."""
+        search_plan = [
+            (kw, _build_server_search_url(kw, yesterday, today, per_page=100))
+            for kw in active_keywords
+        ]
+        list_of_url_ice[:] = [u for _, u in search_plan]
+        self._update(total_keywords=len(search_plan))
+
+        prev_url = 'https://icetrade.by/'
+        total_kw = len(search_plan)
+
+        for kw_idx, (kw, search_url) in enumerate(search_plan):
+            if self._cancel_event.is_set():
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return False
+
+            self._update(
+                current_keyword=kw,
+                completed_keywords=kw_idx,
+                progress_percent=1.0 + (kw_idx / max(total_kw, 1)) * 98.0,
+                stage=f'Поиск на сервере ({kw_idx + 1}/{total_kw}): «{kw}»',
+                next_request_in=0,
+            )
+
+            status, final_url, html, blocked, cancelled = self._navigate_with_block_handling(
+                page,
+                search_url,
+                referer=prev_url,
+                deadline=deadline,
+                fast_mode=fast_mode,
+            )
+            if cancelled:
+                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                return False
+
+            if blocked:
+                warning = (
+                    f'IceTrade ограничил доступ защитой HosterGuard (HTTP {status}) '
+                    f'на запросе «{kw}». Собрано и сохранено новых записей: {len(results)}.'
+                )
+                self._finalize('blocked', results, warning, warning=warning)
+                return False
+
+            prev_url = search_url
+
+            if status != 200:
+                print(f'[IceTrade] Страница поиска «{kw}» вернула HTTP {status}, пропускаем.')
+                self._update(
+                    completed_keywords=kw_idx + 1,
+                    progress_percent=1.0 + ((kw_idx + 1) / max(total_kw, 1)) * 98.0,
+                )
+                if kw_idx + 1 < total_kw:
+                    delay = _compute_step_delay(
+                        deadline,
+                        (total_kw - kw_idx - 1) * 1.5,
+                        min_delay_sec,
+                        max_delay_sec,
+                        fast_mode,
+                    )
+                    if not self._sleep_with_countdown(delay, deadline, f'Переход к следующему слову после «{kw}»'):
+                        self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                        return False
+                continue
+
+            soup = BeautifulSoup(html, 'html.parser')
+            tenders = _extract_listing_tenders(soup)
+            if not tenders:
+                print(f'[IceTrade] Результаты не найдены по запросу «{kw}» ({final_url}).')
+
+            detail_queue: list[tuple[str, str, str]] = []
+            for link, _ in tenders:
+                if link in skip_urls or link in seen_urls:
+                    continue
+                seen_urls.add(link)
+                detail_queue.append((link, kw, search_url))
+
+            kw_start = 1.0 + (kw_idx / max(total_kw, 1)) * 98.0
+            kw_end = 1.0 + ((kw_idx + 0.85) / max(total_kw, 1)) * 98.0
+            outcome = self._process_detail_links(
+                page=page,
+                detail_queue=detail_queue,
+                referer=search_url,
+                deadline=deadline,
+                min_delay_sec=min_delay_sec,
+                max_delay_sec=max_delay_sec,
+                fast_mode=fast_mode,
+                results=results,
+                progress_start=kw_start,
+                progress_end=kw_end,
+                extra_remaining_steps_fn=lambda idx=kw_idx: (total_kw - idx - 1) * 1.5,
+            )
+            if outcome is not None:
+                return False
+
+            self._update(
+                completed_keywords=kw_idx + 1,
+                progress_percent=1.0 + ((kw_idx + 1) / max(total_kw, 1)) * 98.0,
+            )
+
+            if kw_idx + 1 < total_kw:
+                remaining_steps = (total_kw - kw_idx - 1) * 1.5
+                delay = _compute_step_delay(
+                    deadline,
+                    remaining_steps,
+                    min_delay_sec,
+                    max_delay_sec,
+                    fast_mode,
+                )
+                next_kw = search_plan[kw_idx + 1][0]
+                if not self._sleep_with_countdown(
+                    delay,
+                    deadline,
+                    f'Готово «{kw}» ({kw_idx + 1}/{total_kw}), далее «{next_kw}»',
+                ):
+                    self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                    return False
+
+        self._finalize(
+            'completed',
+            results,
+            f'Готово (поиск на сервере): обработано {total_kw} ключевых слов, '
+            f'новых закупок сохранено: {len(results)}.',
+        )
+        return True
+
     def _worker(
         self,
         yesterday: str,
         today: str,
         search_keywords: list[str] | None,
+        search_mode: str,
         target_duration_min: float,
         min_delay_sec: float,
         max_delay_sec: float,
+        max_local_pages: int,
         headless: bool,
         proxy_cfg: dict | None,
         deadline: float | None,
     ) -> None:
-        global list_of_url_ice, list_result, last_run_warning
+        global list_result, last_run_warning
 
         active_keywords = [
             k.strip()
@@ -665,21 +1256,8 @@ class IceJobManager:
         last_run_warning = None
         fast_mode = target_duration_min <= 0
 
-        search_plan = [
-            (
-                kw,
-                'https://icetrade.by/search/auctions?' + urlencode({
-                    'search_text': kw,
-                    'created_from': yesterday,
-                    'created_to': today,
-                }),
-            )
-            for kw in active_keywords
-        ]
-        list_of_url_ice = [u for _, u in search_plan]
-
         self._update(
-            total_keywords=len(search_plan),
+            total_keywords=len(active_keywords),
             stage='Прогрев сессии на icetrade.by...',
         )
 
@@ -707,13 +1285,13 @@ class IceJobManager:
                         _apply_headless_ua_cleanup(context, page)
 
                     print(
-                        f'[IceTrade] Старт фоновой задачи: браузер={channel}, '
-                        f'ключевых слов={len(search_plan)}, цель={target_duration_min:.0f} мин, '
+                        f'[IceTrade] Старт фоновой задачи: режим={search_mode}, браузер={channel}, '
+                        f'ключевых слов={len(active_keywords)}, цель={target_duration_min:.0f} мин, '
                         f'прокси={"да" if proxy_cfg else "нет"}'
                     )
 
                     # Прогрев сессии на главной странице для получения cookies HosterGuard (hg-client-security)
-                    home_status, home_url, _, home_blocked, cancelled = self._navigate_with_block_handling(
+                    home_status, _, _, home_blocked, cancelled = self._navigate_with_block_handling(
                         page,
                         'https://icetrade.by/',
                         referer=None,
@@ -732,172 +1310,35 @@ class IceJobManager:
                         self._finalize('blocked', results, warning, warning=warning)
                         return
 
-                    prev_url = 'https://icetrade.by/'
-                    total_kw = len(search_plan)
-
-                    for kw_idx, (kw, search_url) in enumerate(search_plan):
-                        if self._cancel_event.is_set():
-                            self._finalize('cancelled', results, 'Задача остановлена пользователем.')
-                            return
-
-                        self._update(
-                            current_keyword=kw,
-                            completed_keywords=kw_idx,
-                            progress_percent=1.0 + (kw_idx / max(total_kw, 1)) * 98.0,
-                            stage=f'Поиск ({kw_idx + 1}/{total_kw}): «{kw}»',
-                            next_request_in=0,
-                        )
-
-                        status, final_url, html, blocked, cancelled = self._navigate_with_block_handling(
-                            page,
-                            search_url,
-                            referer=prev_url,
+                    if search_mode == 'local':
+                        self._run_local_mode(
+                            page=page,
+                            active_keywords=active_keywords,
+                            yesterday=yesterday,
+                            today=today,
+                            skip_urls=skip_urls,
+                            seen_urls=seen_urls,
+                            results=results,
                             deadline=deadline,
+                            min_delay_sec=min_delay_sec,
+                            max_delay_sec=max_delay_sec,
+                            max_local_pages=max_local_pages,
                             fast_mode=fast_mode,
                         )
-                        if cancelled:
-                            self._finalize('cancelled', results, 'Задача остановлена пользователем.')
-                            return
-
-                        if blocked:
-                            warning = (
-                                f'IceTrade ограничил доступ защитой HosterGuard (HTTP {status}) '
-                                f'на запросе «{kw}». Собрано и сохранено новых записей: {len(results)}.'
-                            )
-                            self._finalize('blocked', results, warning, warning=warning)
-                            return
-
-                        prev_url = search_url
-
-                        if status != 200:
-                            print(f'[IceTrade] Страница поиска «{kw}» вернула HTTP {status}, пропускаем.')
-                            self._update(
-                                completed_keywords=kw_idx + 1,
-                                progress_percent=1.0 + ((kw_idx + 1) / max(total_kw, 1)) * 98.0,
-                            )
-                            if kw_idx + 1 < total_kw:
-                                delay = _compute_step_delay(
-                                    deadline,
-                                    (total_kw - kw_idx - 1) * 1.5,
-                                    min_delay_sec,
-                                    max_delay_sec,
-                                    fast_mode,
-                                )
-                                if not self._sleep_with_countdown(delay, deadline, f'Переход к следующему слову после «{kw}»'):
-                                    self._finalize('cancelled', results, 'Задача остановлена пользователем.')
-                                    return
-                            continue
-
-                        soup = BeautifulSoup(html, 'html.parser')
-                        table_link = soup.find('table', class_='auctions w100')
-                        if not table_link:
-                            print(f'[IceTrade] Таблица результатов не найдена по запросу «{kw}» ({final_url}).')
-                            links = []
-                        else:
-                            links = [
-                                a['href'] if a['href'].startswith('http') else 'https://icetrade.by' + a['href']
-                                for a in table_link.select('tbody a')
-                                if a.has_attr('href')
-                            ]
-
-                        new_links = []
-                        for link in links:
-                            if link in skip_urls or link in seen_urls:
-                                continue
-                            seen_urls.add(link)
-                            new_links.append(link)
-
-                        for link_idx, link in enumerate(new_links):
-                            remaining_steps = (len(new_links) - link_idx) + (total_kw - kw_idx - 1) * 1.5
-                            delay = _compute_step_delay(
-                                deadline,
-                                remaining_steps,
-                                min_delay_sec,
-                                max_delay_sec,
-                                fast_mode,
-                            )
-                            if not self._sleep_with_countdown(
-                                delay,
-                                deadline,
-                                f'«{kw}» ({kw_idx + 1}/{total_kw}), карточка {link_idx + 1}/{len(new_links)}',
-                            ):
-                                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
-                                return
-
-                            detail_frac = (kw_idx + 0.15 + 0.85 * ((link_idx + 0.5) / max(len(new_links), 1))) / max(total_kw, 1)
-                            with self._lock:
-                                next_processed = self._state['processed_urls'] + 1
-                            self._update(
-                                stage=f'«{kw}» ({kw_idx + 1}/{total_kw}): загрузка карточки {link_idx + 1}/{len(new_links)}',
-                                processed_urls=next_processed,
-                                progress_percent=1.0 + detail_frac * 98.0,
-                                next_request_in=0,
-                            )
-
-                            d_status, d_url, d_html, d_blocked, d_cancelled = self._navigate_with_block_handling(
-                                page,
-                                link,
-                                referer=search_url,
-                                deadline=deadline,
-                                fast_mode=fast_mode,
-                            )
-                            if d_cancelled:
-                                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
-                                return
-
-                            if d_blocked:
-                                warning = (
-                                    f'IceTrade заблокировал переход по ссылке защитой HosterGuard (HTTP {d_status}). '
-                                    f'Собрано и сохранено новых записей: {len(results)}.'
-                                )
-                                self._finalize('blocked', results, warning, warning=warning)
-                                return
-
-                            if d_status != 200:
-                                print(f'[IceTrade] Карточка {link} вернула HTTP {d_status}, пропускаем.')
-                                continue
-
-                            item = _parse_detail_html(d_html, link, kw)
-                            if item:
-                                results.append(item)
-                                saved = self._save_item_incrementally(item)
-                                self._update(
-                                    found_items=len(results),
-                                    stage=(
-                                        f'«{kw}»: найдена и сохранена закупка ({len(results)})'
-                                        if saved
-                                        else f'«{kw}»: обработана карточка {link_idx + 1}/{len(new_links)}'
-                                    ),
-                                )
-
-                        self._update(
-                            completed_keywords=kw_idx + 1,
-                            progress_percent=1.0 + ((kw_idx + 1) / max(total_kw, 1)) * 98.0,
+                    else:
+                        self._run_server_mode(
+                            page=page,
+                            active_keywords=active_keywords,
+                            yesterday=yesterday,
+                            today=today,
+                            skip_urls=skip_urls,
+                            seen_urls=seen_urls,
+                            results=results,
+                            deadline=deadline,
+                            min_delay_sec=min_delay_sec,
+                            max_delay_sec=max_delay_sec,
+                            fast_mode=fast_mode,
                         )
-
-                        if kw_idx + 1 < total_kw:
-                            remaining_steps = (total_kw - kw_idx - 1) * 1.5
-                            delay = _compute_step_delay(
-                                deadline,
-                                remaining_steps,
-                                min_delay_sec,
-                                max_delay_sec,
-                                fast_mode,
-                            )
-                            next_kw = search_plan[kw_idx + 1][0]
-                            if not self._sleep_with_countdown(
-                                delay,
-                                deadline,
-                                f'Готово «{kw}» ({kw_idx + 1}/{total_kw}), далее «{next_kw}»',
-                            ):
-                                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
-                                return
-
-            self._finalize(
-                'completed',
-                results,
-                f'Готово: обработано {total_kw} ключевых слов, новых закупок сохранено: {len(results)}.',
-            )
         except Exception as exc:
             print(f'[IceTrade] Критическая ошибка фоновой задачи: {exc}')
             self._finalize(
@@ -942,6 +1383,7 @@ def start_background_job(
     today: str | None = None,
     search_keywords: list[str] | None = None,
     target_duration_min: float | None = None,
+    search_mode: str | None = None,
 ) -> tuple[bool, dict]:
     """Запускает фоновый парсинг IceTrade и возвращает (started, status)."""
     return job_manager.start_job(
@@ -949,6 +1391,7 @@ def start_background_job(
         today=today,
         search_keywords=search_keywords,
         target_duration_min=target_duration_min,
+        search_mode=search_mode,
     )
 
 
@@ -967,12 +1410,14 @@ def watchdog_icezakupki(
     today: str,
     search_keywords: list[str] | None = None,
     retry_delays=BLOCK_RETRY_DELAYS,
+    search_mode: str | None = None,
 ) -> list[dict]:
     """Синхронный запуск парсинга icetrade.by (для совместимости и вызова из CLI)."""
     started, _ = start_background_job(
         yesterday=yesterday,
         today=today,
         search_keywords=search_keywords,
+        search_mode=search_mode,
     )
     if started and job_manager._thread is not None:
         job_manager._thread.join()

@@ -302,8 +302,9 @@ def ai_start_zaku(request):
 @csrf_exempt
 def form_data_ice(request):
     """Запускает фоновый парсинг данных с сайта icetrade.by."""
+    search_mode = request.POST.get('search_mode') or None
     try:
-        started, job = ice.start_background_job()
+        started, job = ice.start_background_job(search_mode=search_mode)
     except ValueError as e:
         return JsonResponse(
             {

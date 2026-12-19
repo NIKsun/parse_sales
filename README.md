@@ -95,6 +95,8 @@ Copy `.env.example` to `.env` if you want to configure a proxy or custom pacing 
 cp .env.example .env
 ```
 
+- `ICETRADE_SEARCH_MODE` — default IceTrade search mode: `local` (fetch daily listings with `onPage=100` and match keywords locally; fewer requests) or `server` (query `icetrade.by` once per keyword). Also switchable in the web UI toggle.
+- `ICETRADE_MAX_LOCAL_PAGES` — page cap for IceTrade `local` mode (default `15`).
 - `ICETRADE_PROXY` — optional HTTP/HTTPS proxy URL (e.g. `http://user:pass@host:port`).
 - `ICETRADE_TARGET_DURATION_MIN` — target duration of a background IceTrade scraping run in minutes (default `60`; set `0` for fast testing).
 - `ICETRADE_MIN_DELAY_SEC` / `ICETRADE_MAX_DELAY_SEC` — min/max pause bounds between requests (default `20` / `110`).

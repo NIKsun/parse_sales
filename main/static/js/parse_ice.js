@@ -72,6 +72,42 @@ $(document).ready(function() {
 
   let pollTimer = null;
   let seenJobItemUrls = new Set();
+  let selectedSearchMode = null;
+  const MODE_STORAGE_KEY = 'iceTradeSearchMode';
+
+  function applySelectedMode(mode) {
+    if (mode !== 'local' && mode !== 'server') {
+      return;
+    }
+    selectedSearchMode = mode;
+    $('#ice-mode-toggle .ice-mode-btn').each(function() {
+      const isActive = $(this).data('mode') === mode;
+      $(this).toggleClass('active', isActive).attr('aria-pressed', isActive ? 'true' : 'false');
+    });
+    try {
+      window.localStorage.setItem(MODE_STORAGE_KEY, mode);
+    } catch (e) {}
+  }
+
+  function initModeToggle(defaultMode) {
+    let storedMode = null;
+    try {
+      storedMode = window.localStorage.getItem(MODE_STORAGE_KEY);
+    } catch (e) {}
+
+    const initial = (storedMode === 'local' || storedMode === 'server')
+      ? storedMode
+      : (defaultMode === 'server' ? 'server' : 'local');
+    applySelectedMode(initial);
+
+    $('#ice-mode-toggle').on('click', '.ice-mode-btn', function() {
+      if ($(this).prop('disabled')) {
+        return;
+      }
+      const mode = $(this).data('mode');
+      applySelectedMode(mode);
+    });
+  }
 
   function collectInitialTableUrls() {
     const urls = new Set();
@@ -125,6 +161,10 @@ $(document).ready(function() {
 
     $('#ice-btn-start').prop('disabled', isRunning);
     $('#ice-btn-cancel').prop('disabled', !isRunning);
+    $('#ice-mode-toggle .ice-mode-btn').prop('disabled', isRunning);
+    if (isRunning && (job.search_mode === 'local' || job.search_mode === 'server') && selectedSearchMode !== job.search_mode) {
+      applySelectedMode(job.search_mode);
+    }
 
     const $progressBar = $('#ice-progress-bar');
     if (isRunning) {
@@ -140,11 +180,14 @@ $(document).ready(function() {
       $progressBar.css('width', pct + '%');
       $('#ice-progress-pct').text(pct.toFixed(1).replace(/\.0$/, '') + '%');
 
-      const kwPart = job.total_keywords
-        ? ('Ключевые слова: ' + (job.completed_keywords || 0) + '/' + job.total_keywords + ' · ')
-        : '';
+      let modeStatsPart = '';
+      if (job.search_mode === 'local' && job.total_pages) {
+        modeStatsPart = 'Страниц: ' + (job.completed_pages || 0) + '/' + job.total_pages + ' · ';
+      } else if (job.total_keywords) {
+        modeStatsPart = 'Ключевые слова: ' + (job.completed_keywords || 0) + '/' + job.total_keywords + ' · ';
+      }
       const savedPart = 'Новых сохранено: ' + (job.new_saved_items || 0);
-      $('#ice-stage-text').text(kwPart + (job.stage || '') + ' · ' + savedPart);
+      $('#ice-stage-text').text(modeStatsPart + (job.stage || '') + ' · ' + savedPart);
 
       const etaParts = [];
       if (isRunning) {
@@ -295,9 +338,13 @@ $(document).ready(function() {
   }
 
   function start(){
+    const modeToSend = selectedSearchMode || 'local';
     $.ajax({
         url: "/data_ice/",
         type: "POST",
+        data: {
+            search_mode: modeToSend,
+        },
         dataType: "json",
         success: function(response) {
             if (response.job) {
@@ -352,6 +399,7 @@ $(document).ready(function() {
   });
 
   // При открытии или перезагрузке страницы сразу проверяем, не идёт ли уже фоновая задача
+  initModeToggle('local');
   pollStatusOnce();
 
 });
