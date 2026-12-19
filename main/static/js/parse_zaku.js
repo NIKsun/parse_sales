@@ -11,7 +11,7 @@ $(document).ready(function() {
         {title: "Предмет"},
         {title: "Ссылка"},
         {title: "Цена"},
-        {title: "Прогноз"},
+        {title: "Дата"},
     ],
     dom: 'Bfrtip',
     select: {
@@ -153,8 +153,9 @@ function deleteAllFunction() {
         type: "GET",
         dataType: "json",
         success: function(response) {
-            table.clear();
-            table.draw();
+            let tableZaku = $('#table-zaku').DataTable();
+            tableZaku.clear();
+            tableZaku.draw();
         }
     });
 }
@@ -186,8 +187,9 @@ function completeFunctionAll(){
         type: "GET",
         dataType: "json",
         success: function(response) {
-            table.clear();
-            table.draw();
+            let tableZaku = $('#table-zaku').DataTable();
+            tableZaku.clear();
+            tableZaku.draw();
         }
     });
 }

@@ -21,6 +21,7 @@ Main
 <script type="text/javascript" src="{% static 'js/parse_butb.js' %}"></script>
 <script type="text/javascript" src="{% static 'js/parse_zaku.js' %}"> </script>
 <script type="text/javascript" src="{% static 'js/ai/ai_zaku.js' %}"></script>
+<script type="text/javascript" src="{% static 'js/parse_ice.js' %}"></script>
 {% endblock %}
 
 {% block css %}
@@ -36,8 +37,8 @@ Main
         <td data-payer_number="{{ item.payer_number }}">{{ item.payer_number }}</td>
         <td data-name_purchase="{{ item.name_purchase }}">{{ item.name_purchase }}</td>
         <td data-id_purchase="{{ item.id_purchase }}">{{ item.id_purchase }}</td>
-        <td data-date="{{ item.date }}">{{ item.date }}</td>
         <td data-price="{{ item.price }}">{{ item.price }}</td>
+        <td data-date="{{ item.date }}">{{ item.date }}</td>
         <td data-forecast="{{ item.forecast }}">{{ item.forecast }}</td>
     </tr>
     {% endfor %}
@@ -56,10 +57,27 @@ Main
         <td data-main_name_purchase="{{ item.main_name_purchase }}">{{ item.main_name_purchase }}</td>
         <td data-id_purchase="{{ item.url }}">{{ item.url }}</td>
         <td data-price="{{ item.price }}">{{ item.price }}</td>
-        <td data-forecast="{{ item.forecast }}">{{ item.forecast }}</td>
+        <td data-forecast="{{ item.forecast }}">{{ item.location }}</td>
     </tr>
     {% endfor %}
 </table>
 
+<br>
+<br>
+<br>
+<br>
+
+<table id="table-ice">
+    {% for item in parser_ice %}
+    <tr>
+        <td data-name_company="{{ item.name_company }}">{{ item.name_company }}</td>
+        <td data-payer_number="{{ item.payer_number }}">{{ item.payer_number }}</td>
+        <td data-main_name_purchase="{{ item.main_name_purchase }}">{{ item.main_name_purchase }}</td>
+        <td data-id_purchase="{{ item.url }}">{{ item.url }}</td>
+        <td data-price="{{ item.price }}">{{ item.price }}</td>
+        <td data-forecast="{{ item.location }}">{{ item.location }}</td>
+    </tr>
+    {% endfor %}
+</table>
 
 {% endblock %}

@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Parser, ParserDelete, ParserZaku, ParserZakuDelete
+from .models import Parser, ParserDelete, ParserZaku, ParserZakuDelete, ParserIce, ParserIceDelete
 # Register your models here.
 
 @admin.register(Parser)
@@ -24,6 +24,17 @@ class ParserZakuAdmin(admin.ModelAdmin):
                     'main_name_purchase', 'name_purchase', 'price',
                     'location', 'forecast']
 
-@admin.register(ParserZakuDelete)
+@admin.register(ParserIceDelete)
 class ParserZakuDeleteAdmin(admin.ModelAdmin):
     list_display = ['url']
+
+@admin.register(ParserIce)
+class ParserIceAdmin(admin.ModelAdmin):
+    list_display = ['keyword', 'url', 'name_company', 'name_purchase',
+                    'main_name_purchase', 'name_purchase', 'price',
+                    'location', 'forecast']
+
+@admin.register(ParserZakuDelete)
+class ParserIceDeleteAdmin(admin.ModelAdmin):
+    list_display = ['url']
+

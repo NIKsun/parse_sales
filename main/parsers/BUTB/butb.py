@@ -1,210 +1,368 @@
-from playwright.async_api import async_playwright, Playwright, Page
-import sys
-import main.parsers.settings as settings
-from bs4 import BeautifulSoup
-from pprint import pprint
 import asyncio
 from threading import Thread
-from main.models import ParserDelete
 
-today, yesterday = settings.Settings().date_date()
-keywords = settings.Settings().get_keywords()
+from bs4 import BeautifulSoup
+from playwright.async_api import Page, async_playwright
 
+import main.parsers.settings as settings
+from main.models import Parser, ParserDelete
+
+USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/134.0.0.0 Safari/537.36'
+)
+
+MAX_PAGES_PER_KEYWORD = 10
+
+# Module-level state kept for backwards compatibility
 id_purchase_list = []
-
 list_of_keywords = []
+keywords = settings.Settings().get_keywords()
+today, yesterday = settings.Settings().date_date()
 
-async def check_page(page: Page) -> tuple[Page, list]:
-    """Функция проверяет страницу на наличие товаров."""
+
+def _get_existing_ids() -> set[str]:
+    """Возвращает ID закупок, которые уже завершены или уже находятся в активной таблице BUTB."""
+    existing = set()
+    try:
+        existing.update(ParserDelete.objects.values_list('id_purchase', flat=True))
+    except Exception as e:
+        print(f'[BUTB] Не удалось загрузить ParserDelete: {e}')
+    try:
+        existing.update(Parser.objects.values_list('id_purchase', flat=True))
+    except Exception as e:
+        print(f'[BUTB] Не удалось загрузить Parser: {e}')
+    return existing
+
+
+def _extract_span_value(soup: BeautifulSoup, label: str, occurrence: int = 0) -> str | None:
+    """Находит текстовое значение следующего span непосредственно после указанного вхождения метки."""
+    matches = soup.find_all('span', string=lambda s: isinstance(s, str) and s.strip() == label)
+    if not matches or len(matches) <= occurrence:
+        return None
+    next_span = matches[occurrence].find_next('span')
+    if not next_span:
+        return None
+    val = next_span.get_text(' ', strip=True)
+    return val if val else None
+
+
+async def _wait_for_search_results(page: Page, prev_first_text: str):
+    """Ожидает завершения AJAX-обновления таблицы результатов JSF/ICEFaces."""
+    try:
+        async with page.expect_response(
+            lambda r: 'reestrauctions.html' in r.url and r.request.method == 'POST',
+            timeout=15000,
+        ):
+            await page.get_by_role('button', name='Искать').click()
+    except Exception:
+        # Если запрос завершился до перехвата или без отдельного POST
+        pass
+
+    try:
+        await page.wait_for_function(
+            """(prevFirst) => {
+                const links = document.querySelectorAll("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+                if (links.length === 0) return true;
+                return links[0].textContent.trim() !== prevFirst;
+            }""",
+            arg=prev_first_text,
+            timeout=10000,
+        )
+    except Exception:
+        pass
+
+    await page.wait_for_timeout(500)
+
+
+async def check_page(page: Page) -> tuple[Page, list, bool]:
+    """Проверяет текущую страницу таблицы BUTB и возвращает (page, links, has_next_page)."""
     html_content = await page.content()
     soup = BeautifulSoup(html_content, 'html.parser')
-    a_href_page_find = soup.find(class_="ui-datatable-data ui-widget-content")
-    if a_href_page_find is None:
-        return (page, [])
-    a_href_page_find = a_href_page_find.find_all('a')
+    tbody = soup.find(class_='ui-datatable-data ui-widget-content')
+    if tbody is None:
+        return page, [], False
 
-    if len(a_href_page_find) == 20:
-        element_id = a_href_page_find[19]['id'].replace(':', '\\:').replace('\u0000', '')
-        await page.wait_for_selector(f'#{element_id}', state='detached')
+    a_href_page_find = tbody.find_all('a')
+    tr_find_all = tbody.find_all('tr')
 
-        html_content = await page.content()
-        soup = BeautifulSoup(html_content, 'html.parser')
-        tdoby_page_find = soup.find(class_="ui-datatable-data ui-widget-content")
-        if tdoby_page_find is None:
-            return (page, [])
-
-        a_href_page_find = tdoby_page_find.find_all('a')
-        tr_find_all = tdoby_page_find.find_all('tr')
-
-        new_a_href_page_find = []
-
-        for tr, a in zip(tr_find_all, a_href_page_find):
-
-            if str(tr.find_all('td')[0].text.split()[0].replace('-', '')) in id_purchase_list:
+    filtered_links = []
+    for tr, a in zip(tr_find_all, a_href_page_find):
+        tds = tr.find_all('td')
+        if tds:
+            row_id = tds[0].get_text(' ', strip=True).split()[0].replace('-', '')
+            if row_id in id_purchase_list:
                 continue
-            new_a_href_page_find.append(a)
+        filtered_links.append(a)
 
-        return (page, new_a_href_page_find)
+    next_btn = soup.select_one('.ui-paginator-next')
+    has_next = bool(next_btn and 'ui-state-disabled' not in (next_btn.get('class') or []))
 
-    return (page, [])
+    return page, filtered_links, has_next
+
 
 async def parse_a_href(page: Page) -> tuple[Page, list]:
-    """Функция для парсинга ссылок на страницы."""
-    async def index_span(elements, keyword):
-        index = 0
-        if keyword in ('Полное наименование', 'УНП'):
-            elements = elements[23:]
-            index = 23
-        for element in elements:
-            if element.text == keyword:
+    """Функция для парсинга карточки закупки BUTB."""
+    html_content = await page.content()
+    soup = BeautifulSoup(html_content, 'html.parser')
+
+    try:
+        register_text = _extract_span_value(soup, 'Регистрационный номер')
+        if not register_text:
+            return page, []
+
+        # Первое вхождение — оператор (БУТБ), второе — заказчик
+        name_company_text = (
+            _extract_span_value(soup, 'Полное наименование', occurrence=1)
+            or _extract_span_value(soup, 'Полное наименование', occurrence=0)
+            or 'Не найдено'
+        )
+
+        date_text = (
+            _extract_span_value(soup, 'Дата размещения приглашения')
+            or _extract_span_value(soup, 'Дата размещения заявки на покупку')
+            or _extract_span_value(soup, 'Дата размещения')
+            or 'no'
+        )
+
+        name_purchase_text = (
+            _extract_span_value(soup, 'Наименование закупки')
+            or _extract_span_value(soup, 'Наименование процедуры')
+            or 'Не найдено'
+        )
+
+        # На BUTB в части шаблонов встречается латинская "c" вместо кириллической "с"
+        price_text = None
+        for price_label in (
+            'Предельная cтоимость закупки',
+            'Предельная стоимость закупки',
+            'Ориентировочная cтоимость закупки',
+            'Ориентировочная стоимость закупки',
+        ):
+            price_text = _extract_span_value(soup, price_label)
+            if price_text:
                 break
-            index += 1
-        return index
+        if not price_text:
+            price_text = 'Не указана'
+        else:
+            price_text = price_text.replace('\xa0', '').replace('\\xa', '')
 
-    list_of_objects = []
+        # Первое вхождение УНП — оператор (БУТБ), второе — заказчик
+        payer_account_num_text = (
+            _extract_span_value(soup, 'УНП', occurrence=1)
+            or _extract_span_value(soup, 'УНП', occurrence=0)
+            or 'Не найдено'
+        )
 
+        list_of_objects = [
+            register_text,
+            name_company_text,
+            date_text,
+            name_purchase_text,
+            price_text,
+            payer_account_num_text,
+            'No',
+        ]
+        return page, list_of_objects
+    except Exception as e:
+        print(f'[BUTB] Ошибка парсинга карточки {page.url}: {e}')
+        return page, []
+
+
+async def step(page: Page, keyword: str, date_from: str, date_to: str) -> tuple[Page, str]:
+    """Открывает реестр закупок BUTB и выполняет поиск по ключевому слову и диапазону дат."""
+    await page.goto('https://zakupki.butb.by/auctions/reestrauctions.html', wait_until='domcontentloaded', timeout=30000)
+    try:
+        await page.wait_for_selector("tbody.ui-datatable-data a[id^='fra:reestrAu:']", state='attached', timeout=15000)
+    except Exception:
+        pass
+
+    prev_first = await page.evaluate(
+        """() => {
+            const a = document.querySelector("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+            return a ? a.textContent.trim() : '';
+        }"""
+    )
+
+    expand_link = page.get_by_role('link', name='Раскрыть форму поиска')
+    if await expand_link.count() and await expand_link.is_visible():
+        await expand_link.click()
+
+    await page.wait_for_selector('text="УНП заказчика (организатора)"', state='attached', timeout=15000)
     html_content = await page.content()
     soup = BeautifulSoup(html_content, 'html.parser')
+    subject_span = soup.find(lambda tag: tag.name == 'span' and tag.text == 'Предмет закупки')
+    input_name = subject_span.find_parent('span').find_all('input')[0].attrs['name']
 
-    register = soup(text='Регистрационный номер')
-    register_tr = register[0].find_parent('div')
-    register_all_span = register_tr.find_all('span')
-    register_index = await index_span(register_all_span, 'Регистрационный номер')
-    register_text = register_all_span[register_index + 1].text
-    list_of_objects.append(register_text)
+    subject_input = page.locator(f'input[name="{input_name}"]')
+    await subject_input.click()
+    await subject_input.fill(keyword)
 
-    name_company = soup(text='Полное наименование')
-    name_company_tr = name_company[1].find_parent('div')
-    name_company_all_span = name_company_tr.find_all('span')
-    name_company_index = await index_span(name_company_all_span, 'Полное наименование')
-    name_company_text = name_company_all_span[name_company_index + 1].text
-    list_of_objects.append(name_company_text)
+    date1 = page.locator('input[name="fra\\:date1"]')
+    await date1.click()
+    await date1.fill(date_from)
 
-    date = soup(text='Дата размещения приглашения')
-    date_tr = date[0].find_parent('div')
-    date_all_span = date_tr.find_all('span')
-    date_index = await index_span(date_all_span, 'Дата размещения приглашения')
-    date_text = date_all_span[date_index + 1].text
-    list_of_objects.append(date_text)
+    date2 = page.locator('input[name="fra\\:date2"]')
+    await date2.click()
+    await date2.fill(date_to)
 
-    name_purchase = soup(text='Наименование закупки')
-    name_purchase_tr = name_purchase[0].find_parent('div')
-    name_purchase_all_span = name_purchase_tr.find_all('span')
-    name_purchase_index = await index_span(name_purchase_all_span, 'Наименование закупки')
-    name_purchase_text = name_purchase_all_span[name_purchase_index + 1].text
-    list_of_objects.append(name_purchase_text)
-
-    price = soup(text='Предельная cтоимость закупки')
-    text_price = 'Предельная cтоимость закупки'
-    if len(price) == 0:
-        price = soup(text='Ориентировочная cтоимость закупки')
-        text_price = 'Ориентировочная cтоимость закупки'
-    price_tr = price[0].find_parent('div')
-    price_all_span = price_tr.find_all('span')
-    price_index = await index_span(price_all_span, text_price)
-    price_text = price_all_span[price_index + 1].text
-    price_text = price_text.replace("\xa0", "").replace("\\xa", "")
-    list_of_objects.append(price_text)
-
-    payer_account_num = soup(text='УНП')
-    payer_account_num_tr = payer_account_num[1].find_parent('div')
-    payer_account_num_all_span = payer_account_num_tr.find_all('span')
-    payer_account_num_index = await index_span(payer_account_num_all_span, 'УНП')
-    payer_account_num_text = payer_account_num_all_span[payer_account_num_index + 1].text
-    list_of_objects.append(payer_account_num_text)
-
-    location = soup(text='Место нахождения')
-    location_tr = location[0].find_parent('div')
-    location_all_span = location_tr.find_all('span')
-    location_index = await index_span(location_all_span, 'Место нахождения')
-    location_text = location_all_span[location_index].text
-    list_of_objects.append(location_text)
-
-    return (page, list_of_objects)
+    await _wait_for_search_results(page, prev_first)
+    new_first = await page.evaluate(
+        """() => {
+            const a = document.querySelector("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+            return a ? a.textContent.trim() : '';
+        }"""
+    )
+    return page, new_first
 
 
+async def run(
+    search_keywords: list[str] | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> list[dict[str, list]]:
+    """Функция парсинга BUTB в одном экземпляре Chromium."""
+    global id_purchase_list, list_of_keywords
 
-async def step(page: Page, keyword: str) -> Page:
-    """Функция перехода на страницу предметов."""
-    await page.goto("https://zakupki.butb.by/auctions/reestrauctions.html")
-    await page.get_by_role("link", name="Раскрыть форму поиска").click()
-    await page.wait_for_selector('text="УНП заказчика (организатора)"', state='attached')
-    html_content = await page.content()
-    soup = BeautifulSoup(html_content, 'html.parser')
-    input_id = soup.find(lambda tag: tag.name == 'span' and tag.text == 'Предмет закупки').find_parent('tr').find_all('input')[0].attrs
-    await page.locator(f"input[name='{input_id['name']}']").click()
-    await page.locator(f"input[name='{input_id['name']}']").fill(keyword)
-    await page.locator("input[name=\"fra\\:date1\"]").click()
-    await page.locator("input[name=\"fra\\:date1\"]").fill(yesterday)
-    await page.locator("input[name=\"fra\\:date2\"]").click()
-    await page.locator("input[name=\"fra\\:date2\"]").fill(today)
-    await page.get_by_role("button", name="Искать").click()
+    active_keywords = search_keywords if search_keywords is not None else settings.Settings().get_keywords()
+    if date_from is None or date_to is None:
+        today_val, yesterday_val = settings.Settings().date_date()
+        date_to = date_to or today_val
+        date_from = date_from or yesterday_val
 
-    return page
-
-async def run() -> list[dict[str, list[any]]]:
-    """Функция парсинга"""
-    global list_of_keywords
+    skip_ids = _get_existing_ids()
+    id_purchase_list = list(skip_ids)
+    seen_ids: set[str] = set()
     result = []
+
     async with async_playwright() as playwright:
-        for keyword in keywords:
-            browser = await playwright.chromium.launch(headless=True)
-            context = await browser.new_context()
-            page = await context.new_page()
-            user_agent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/65.0.3312.0 Safari/537.36'
+        browser = await playwright.chromium.launch(headless=True)
+        context = await browser.new_context(user_agent=USER_AGENT, locale='ru-RU')
+        page = await context.new_page()
 
-            await page.set_extra_http_headers({'User-Agent': user_agent})
-
+        for keyword in active_keywords:
             keyword_dict = {keyword: []}
-            page = await step(page, keyword)
+            try:
+                page, current_first = await step(page, keyword, date_from, date_to)
 
-            while True:
-                page, a_href_page_find = await check_page(page)
-                if len(a_href_page_find) == 0:
-                    break
+                for _page_num in range(MAX_PAGES_PER_KEYWORD):
+                    page, a_href_page_find, has_next = await check_page(page)
+                    if not a_href_page_find:
+                        break
 
-                for a_href in a_href_page_find:
-                    html_content = await page.content()
-                    soup = BeautifulSoup(html_content, 'html.parser')
+                    for idx, a_href in enumerate(a_href_page_find):
+                        element_id = a_href.get('id', '').replace(':', '\\:').replace('\u0000', '')
+                        if not element_id:
+                            continue
 
-                    element_id = a_href['id'].replace(':', '\\:').replace('\u0000', '')
-                    element = await page.query_selector(f'#{element_id}')
-                    await element.click()
+                        locator = page.locator(f'#{element_id}')
+                        if await locator.count() == 0:
+                            continue
 
-                    await page.wait_for_url('https://zakupki.butb.by/auctions/viewinvitation.html')
+                        try:
+                            await locator.click()
+                            await page.wait_for_url('https://zakupki.butb.by/auctions/viewinvitation.html', timeout=15000)
+                            await page.wait_for_timeout(300)
+                            page, list_element = await parse_a_href(page)
 
-                    html_content = await page.content()
-                    soup = BeautifulSoup(html_content, 'html.parser')
+                            if list_element:
+                                reg_id = list_element[0]
+                                if reg_id not in seen_ids and reg_id not in skip_ids:
+                                    seen_ids.add(reg_id)
+                                    keyword_dict[keyword].append(list_element)
+                                    print(list_element)
+                                    print(keyword)
+                        except Exception as e:
+                            print(f'[BUTB] Ошибка перехода по ссылке {a_href.get("id")}: {e}')
 
-                    page, list_element = await parse_a_href(page)
-                    print(list_element)
-                    keyword_dict[keyword].append(list_element)
+                        # Возврат назад сохраняет результаты поиска в JSF-сессии
+                        try:
+                            await page.go_back(wait_until='domcontentloaded', timeout=15000)
+                            await page.wait_for_timeout(500)
+                            first_after_back = await page.evaluate(
+                                """() => {
+                                    const a = document.querySelector("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+                                    return a ? a.textContent.trim() : '';
+                                }"""
+                            )
+                            if not first_after_back or first_after_back != current_first:
+                                page, current_first = await step(page, keyword, date_from, date_to)
+                        except Exception:
+                            page, current_first = await step(page, keyword, date_from, date_to)
 
-                    await page.goto("https://zakupki.butb.by/auctions/reestrauctions.html")
+                    if not has_next:
+                        break
+
+                    # Переход на следующую страницу пагинатора
+                    next_locator = page.locator('.ui-paginator-next:not(.ui-state-disabled)')
+                    if await next_locator.count() == 0:
+                        break
+                    prev_first = current_first
+                    try:
+                        async with page.expect_response(
+                            lambda r: 'reestrauctions.html' in r.url and r.request.method == 'POST',
+                            timeout=15000,
+                        ):
+                            await next_locator.click()
+                    except Exception:
+                        await next_locator.click()
+                    try:
+                        await page.wait_for_function(
+                            """(prevFirst) => {
+                                const a = document.querySelector("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+                                return !a || a.textContent.trim() !== prevFirst;
+                            }""",
+                            arg=prev_first,
+                            timeout=10000,
+                        )
+                    except Exception:
+                        pass
+                    await page.wait_for_timeout(500)
+                    current_first = await page.evaluate(
+                        """() => {
+                            const a = document.querySelector("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+                            return a ? a.textContent.trim() : '';
+                        }"""
+                    )
+            except Exception as e:
+                print(f'[BUTB] Ошибка при обработке ключевого слова "{keyword}": {e}')
 
             result.append(keyword_dict)
-            await context.close()
-            await browser.close()
+
+        await context.close()
+        await browser.close()
+
     list_of_keywords = result
     return result
 
+
 def run_programm():
     """Функция запуска парсера."""
-    global id_purchase_list
+    global id_purchase_list, list_of_keywords
 
-    db: ParserDelete = ParserDelete.objects.all()
-    id_purchase_list = [obj.id_purchase for obj in db]
+    today_val, yesterday_val = settings.Settings().date_date()
+    id_purchase_list = list(_get_existing_ids())
+    outcome: dict = {'result': [], 'error': None}
 
-    def run_async_code() -> list[dict[str, list[any]]]:
-        """Функция для асинхронного запуска парсера."""
+    def run_async_code():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        result = loop.run_until_complete(run())
-        loop.close()
-        return result
+        try:
+            outcome['result'] = loop.run_until_complete(
+                run(date_from=yesterday_val, date_to=today_val)
+            )
+        except Exception as exc:
+            outcome['error'] = exc
+        finally:
+            loop.close()
 
     thread = Thread(target=run_async_code)
     thread.start()
     thread.join()
 
+    if outcome['error'] is not None:
+        raise outcome['error']
+
+    list_of_keywords = outcome['result']
     return list_of_keywords

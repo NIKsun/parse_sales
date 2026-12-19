@@ -2,11 +2,11 @@ from django.shortcuts import render, redirect
 import sys
 import main.parsers.BUTB.butb as butb
 import main.parsers.goszakupki.zaku as zaku
+import main.parsers.ice.ice as ice
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from .models import Parser, ParserDelete, ParserZaku, ParserZakuDelete
+from .models import Parser, ParserDelete, ParserZaku, ParserZakuDelete, ParserIce, ParserIceDelete
 import uuid
-from .ai_assistent.run_zaku_sync import run_programm
 
 
 # Create your views here.
@@ -29,7 +29,7 @@ def form_data_butb(request):
                 new_name_purchase = element[new_keyword][digit][3]
                 new_price = element[new_keyword][digit][4]
                 new_payer_number = element[new_keyword][digit][5]
-                new_location = element[new_keyword][digit][6]
+
 
                 if ParserDelete.objects.filter(id_purchase=new_id_purchase).exists():
                     continue
@@ -43,7 +43,7 @@ def form_data_butb(request):
                                           date=new_date,
                                           price=new_price,
                                           payer_number=new_payer_number,
-                                          location=new_location,
+                                          location='no',
                                           forecast='Нету',
                                           )
 
@@ -55,6 +55,7 @@ def form_data_butb(request):
                                  'date': new_date,
                                  'price': new_price,
                                  'payer_number': new_payer_number,
+                                 'location': 'no',
                                  'forecast': 'Нету',
                                 })
 
@@ -110,10 +111,14 @@ def index(request):
     """Функция для отображения главной страницы."""
     parser = Parser.objects.all()
     parser_zaku = ParserZaku.objects.all()
-
+    parser_ice = ParserIce.objects.all()
+    result_parser = []
+    for item in parser:
+        print()
     context = {
         'parser': parser,
         'parser_zaku': parser_zaku,
+        'parser_ice': parser_ice,
     }
     return render(request, 'main/index.html', context)
 
@@ -252,6 +257,9 @@ def ai_start_zaku(request):
     """Функция для запуска AI для zakupki."""
     if request.method == 'POST':
         db_zaku = ParserZaku.objects.all()
+
+        from main.ai_assistent.run_zaku import run_programm
+
         new_db_zaku = run_programm(db_zaku)
 
         parser_zaku = []
@@ -289,6 +297,111 @@ def ai_start_zaku(request):
         }
 
     return JsonResponse(context, safe=False)
+
+
+@csrf_exempt
+def form_data_ice(request):
+    """Функция для парсинга данных с сайта icetrade."""
+    result = ice.run_program()  # Изменил на run_program(), так как в дебаге у вас было run_program()
+    parser_ice_for_json = []
+
+    for item in result:
+
+        if ParserIceDelete.objects.filter(url=item['url_purchase']).exists():
+            continue
+
+        if ParserIce.objects.filter(url=item['url_purchase']).exists():
+            continue
+
+        ParserIce.objects.create(
+            keyword=item['keyword'],
+            url=item['url_purchase'],
+            name_company=item['name_company'],
+            payer_number=item['payer_number'],
+            main_name_purchase=item['main_name_purchase'],
+            name_purchase=item['name_purchase'],
+            price=item['price'],
+            location=item['location'],
+            forecast='Нету',
+        )
+
+        parser_ice_for_json.append({
+            'keyword': item['keyword'],
+            'url': item['url_purchase'],
+            'name_company': item['name_company'],
+            'payer_number': item['payer_number'],
+            'main_name_purchase': item['main_name_purchase'],
+            'name_purchase': item['name_purchase'],
+            'price': item['price'],
+            'location': item['location'],
+            'forecast': 'Нету',
+        })
+
+    context = {
+        'parser_ice': parser_ice_for_json,
+        'warning': ice.last_run_warning,
+    }
+
+    return JsonResponse(context, safe=False)
+
+
+def delete_all_ice(request):
+    """Функция для удаления всех записей из таблицы icetrade."""
+    if request.method == 'GET':
+        ParserIce.objects.all().delete()
+        return JsonResponse('ok', safe=False)
+
+
+@csrf_exempt
+def complete_ice(request):
+    """Функция для завершения парсинга данных с сайта icetrade."""
+    if request.method == 'POST':
+        list_id = request.POST.getlist('id_list[]')
+        list_id = list(filter(None, list_id))
+
+        for id_item in list_id:
+            queryset = ParserIce.objects.filter(url=id_item)
+            if queryset.exists():
+                ParserIceDelete.objects.create(
+                    url=id_item,
+                )
+                queryset.delete()
+
+        table = ParserIce.objects.all()
+        table_for_json = []
+        for item in table:
+            table_for_json.append({
+                'keyword': item.keyword,
+                'url': item.url,
+                'name_company': item.name_company,
+                'payer_number': item.payer_number,
+                'main_name_purchase': item.main_name_purchase,
+                'name_purchase': item.name_purchase,
+                'price': item.price,
+                'location': item.location,
+                'forecast': item.forecast,
+            })
+
+        context = {
+            'parser_ice': table_for_json,
+        }
+        return JsonResponse(context, safe=False)
+
+
+@csrf_exempt
+def complete_all_ice(request):
+    """Функция для завершения парсинга данных с сайта icetrade."""
+    if request.method == 'GET':
+        parser_ice_all = ParserIce.objects.all()
+
+        # Переносим в удаленные
+        for item in parser_ice_all:
+            ParserIceDelete.objects.create(
+                url=item.url,
+            )
+
+        parser_ice_all.delete()
+        return JsonResponse('ok', safe=False)
 
 # @csrf_exempt
 # def ai_start_butb(request):

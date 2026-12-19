@@ -13,4 +13,8 @@ urlpatterns = [
     path('complete_all_zaku/', views.complete_all_zaku, name='complete_all_zaku'),
     path('ai_start/', views.ai_start_zaku, name='ai_start'),
     path('ai_start_butb/', views.ai_start_butb, name='ai_start_butb'),
+    path('data_ice/', views.form_data_ice, name='form_data_ice'),
+    path('delete_all_ice/', views.delete_all_ice, name='delete_all_ice'),
+    path('complete_ice/', views.complete_ice, name='complete_ice'),
+    path('complete_all_ice/', views.complete_all_ice, name='complete_all_ice')
 ]
