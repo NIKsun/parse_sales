@@ -59,13 +59,6 @@ $(document).ready(function() {
                 start();
             }
         },
-        {
-            text: 'Старт ИИ',
-            className: 'button-table',
-            action: function (e, dt, node, config){
-                startAi();
-            }
-        },
     ]
 });
 
@@ -98,31 +91,13 @@ function step(item){
     priceCell.textContent = item.price;
     row.appendChild(priceCell);
 
-    let forecastCell = document.createElement('td');
-    forecastCell.setAttribute('data-forecast', item.forecast);
-    forecastCell.textContent = item.forecast;
-    row.appendChild(forecastCell);
+    let locationCell = document.createElement('td');
+    locationCell.setAttribute('data-location', item.location);
+    locationCell.textContent = item.location;
+    row.appendChild(locationCell);
 
     return row;
 
-}
-
-function startAi(){
-    $.ajax({
-        url: "/ai_start/",
-        type: "POST",
-        success: function(response) {
-            let tableZaku = $('#table-zaku').DataTable();
-            tableZaku.clear();
-            response.parser_zaku.forEach(function(item) {
-
-                row = step(item);
-
-                tableZaku.row.add(row);
-            });
-            tableZaku.draw();
-        }
-    });
 }
 
 function completeFunction(id_list){

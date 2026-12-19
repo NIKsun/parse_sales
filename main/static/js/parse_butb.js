@@ -12,7 +12,6 @@ $(document).ready(function() {
         {title: "Регистрационный номер"},
         {title: "Цена"},
         {title: "Дата"},
-        {title: "Прогноз"},
     ],
     dom: 'Bfrtip',
     select: {
@@ -64,13 +63,6 @@ $(document).ready(function() {
                 start();
             }
         },
-        {
-            text: 'Старт ИИ',
-            className: 'button-table',
-            action: function (e, dt, node, config){
-                startAi();
-            }
-        },
     ]
 });
 
@@ -111,11 +103,6 @@ function step(item){
     priceCell.textContent = item.price;
     row.appendChild(priceCell);
 
-
-    let forecastCell = document.createElement('td');
-    forecastCell.setAttribute('data-forecast', item.forecast);
-    forecastCell.textContent = item.forecast;
-    row.appendChild(forecastCell);
 
     return row;
 
@@ -197,23 +184,6 @@ function start() {
     });
 }
 
-
-function startAi(){
-    $.ajax({
-        url: "/ai_start_butb/",
-        type: "POST",
-        success: function(response) {
-            table.clear();
-            response.parser.forEach(function(item) {
-
-                row = step(item);
-
-                table.row.add(row);
-            });
-            table.draw();
-        }
-    });
-}
 
 });
 
