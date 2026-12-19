@@ -12,6 +12,8 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 import os
 from pathlib import Path
 
+from father_help import logging_setup
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -129,5 +131,9 @@ STATICFILES_DIRS = [
 # https://docs.djangoproject.com/en/4.2/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Logging
+# При каждом запуске сервера создаётся новый файл logs/father_help_<дата>_<время>.log
+LOGGING = logging_setup.configure(BASE_DIR)
 
 os.environ["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"

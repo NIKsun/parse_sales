@@ -1,210 +1,511 @@
-from playwright.async_api import async_playwright, Playwright, Page
-import sys
-import main.parsers.settings as settings
+from contextlib import ExitStack
+
 from bs4 import BeautifulSoup
-from pprint import pprint
-import asyncio
-from threading import Thread
-from main.models import ParserDelete
+from django.db import close_old_connections
+from playwright.sync_api import Page, sync_playwright
 
-today, yesterday = settings.Settings().date_date()
-keywords = settings.Settings().get_keywords()
+import main.parsers.settings as settings
+from main.models import Parser, ParserDelete
+from main.parsers.job_base import (
+    BaseJobManager,
+    apply_headless_ua_cleanup,
+    is_truthy_env,
+    launch_browser,
+    safe_close,
+)
 
+REESTR_URL = 'https://zakupki.butb.by/auctions/reestrauctions.html'
+VIEW_URL = 'https://zakupki.butb.by/auctions/viewinvitation.html'
+MAX_PAGES_PER_KEYWORD = 10
+
+# Module-level state kept for backwards compatibility
 id_purchase_list = []
-
 list_of_keywords = []
+keywords = settings.Settings().get_keywords()
+today, yesterday = settings.Settings().date_date()
 
-async def check_page(page: Page) -> tuple[Page, list]:
-    """Функция проверяет страницу на наличие товаров."""
-    html_content = await page.content()
+
+def _get_existing_ids() -> set[str]:
+    """Возвращает ID закупок, которые уже завершены или уже находятся в активной таблице BUTB."""
+    existing = set()
+    close_old_connections()
+    try:
+        existing.update(ParserDelete.objects.values_list('id_purchase', flat=True))
+    except Exception as e:
+        print(f'[BUTB] Не удалось загрузить ParserDelete: {e}')
+    try:
+        existing.update(Parser.objects.values_list('id_purchase', flat=True))
+    except Exception as e:
+        print(f'[BUTB] Не удалось загрузить Parser: {e}')
+    return existing
+
+
+def _extract_span_value(soup: BeautifulSoup, label: str, occurrence: int = 0) -> str | None:
+    """Находит текстовое значение следующего span непосредственно после указанного вхождения метки."""
+    matches = soup.find_all('span', string=lambda s: isinstance(s, str) and s.strip() == label)
+    if not matches or len(matches) <= occurrence:
+        return None
+    next_span = matches[occurrence].find_next('span')
+    if not next_span:
+        return None
+    val = next_span.get_text(' ', strip=True)
+    return val if val else None
+
+
+def _get_first_result_text(page: Page) -> str:
+    return page.evaluate(
+        """() => {
+            const a = document.querySelector("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+            return a ? a.textContent.trim() : '';
+        }"""
+    )
+
+
+def _wait_for_search_results(page: Page, prev_first_text: str) -> None:
+    """Ожидает завершения AJAX-обновления таблицы результатов JSF/ICEFaces."""
+    try:
+        with page.expect_response(
+            lambda r: 'reestrauctions.html' in r.url and r.request.method == 'POST',
+            timeout=15000,
+        ):
+            page.get_by_role('button', name='Искать').click()
+    except Exception:
+        # Если запрос завершился до перехвата или без отдельного POST
+        pass
+
+    try:
+        page.wait_for_function(
+            """(prevFirst) => {
+                const links = document.querySelectorAll("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+                if (links.length === 0) return true;
+                return links[0].textContent.trim() !== prevFirst;
+            }""",
+            arg=prev_first_text,
+            timeout=10000,
+        )
+    except Exception:
+        pass
+
+    page.wait_for_timeout(500)
+
+
+def _check_page(page: Page, skip_ids: set[str], seen_ids: set[str]) -> tuple[list, bool]:
+    """Проверяет текущую страницу таблицы BUTB и возвращает (links, has_next_page)."""
+    html_content = page.content()
     soup = BeautifulSoup(html_content, 'html.parser')
-    a_href_page_find = soup.find(class_="ui-datatable-data ui-widget-content")
-    if a_href_page_find is None:
-        return (page, [])
-    a_href_page_find = a_href_page_find.find_all('a')
+    tbody = soup.select_one('.ui-datatable-data.ui-widget-content')
+    if tbody is None:
+        return [], False
 
-    if len(a_href_page_find) == 20:
-        element_id = a_href_page_find[19]['id'].replace(':', '\\:').replace('\u0000', '')
-        await page.wait_for_selector(f'#{element_id}', state='detached')
+    a_href_page_find = tbody.find_all('a')
+    tr_find_all = tbody.find_all('tr')
 
-        html_content = await page.content()
-        soup = BeautifulSoup(html_content, 'html.parser')
-        tdoby_page_find = soup.find(class_="ui-datatable-data ui-widget-content")
-        if tdoby_page_find is None:
-            return (page, [])
-
-        a_href_page_find = tdoby_page_find.find_all('a')
-        tr_find_all = tdoby_page_find.find_all('tr')
-
-        new_a_href_page_find = []
-
-        for tr, a in zip(tr_find_all, a_href_page_find):
-
-            if str(tr.find_all('td')[0].text.split()[0].replace('-', '')) in id_purchase_list:
+    filtered_links = []
+    for tr, a in zip(tr_find_all, a_href_page_find):
+        tds = tr.find_all('td')
+        if tds:
+            row_id = tds[0].get_text(' ', strip=True).split()[0].replace('-', '')
+            if row_id in skip_ids or row_id in seen_ids:
                 continue
-            new_a_href_page_find.append(a)
+        filtered_links.append(a)
 
-        return (page, new_a_href_page_find)
+    next_btn = soup.select_one('.ui-paginator-next')
+    has_next = bool(next_btn and 'ui-state-disabled' not in (next_btn.get('class') or []))
 
-    return (page, [])
+    return filtered_links, has_next
 
-async def parse_a_href(page: Page) -> tuple[Page, list]:
-    """Функция для парсинга ссылок на страницы."""
-    async def index_span(elements, keyword):
-        index = 0
-        if keyword in ('Полное наименование', 'УНП'):
-            elements = elements[23:]
-            index = 23
-        for element in elements:
-            if element.text == keyword:
+
+def _parse_a_href(page: Page) -> list | None:
+    """Парсит карточку закупки BUTB."""
+    html_content = page.content()
+    soup = BeautifulSoup(html_content, 'html.parser')
+
+    try:
+        register_text = _extract_span_value(soup, 'Регистрационный номер')
+        if not register_text:
+            return None
+
+        # Первое вхождение — оператор (БУТБ), второе — заказчик
+        name_company_text = (
+            _extract_span_value(soup, 'Полное наименование', occurrence=1)
+            or _extract_span_value(soup, 'Полное наименование', occurrence=0)
+            or 'Не найдено'
+        )
+
+        date_text = (
+            _extract_span_value(soup, 'Дата размещения приглашения')
+            or _extract_span_value(soup, 'Дата размещения заявки на покупку')
+            or _extract_span_value(soup, 'Дата размещения')
+            or 'no'
+        )
+
+        name_purchase_text = (
+            _extract_span_value(soup, 'Наименование закупки')
+            or _extract_span_value(soup, 'Наименование процедуры')
+            or 'Не найдено'
+        )
+
+        # На BUTB в части шаблонов встречается латинская "c" вместо кириллической "с"
+        price_text = None
+        for price_label in (
+            'Предельная cтоимость закупки',
+            'Предельная стоимость закупки',
+            'Ориентировочная cтоимость закупки',
+            'Ориентировочная стоимость закупки',
+        ):
+            price_text = _extract_span_value(soup, price_label)
+            if price_text:
                 break
-            index += 1
-        return index
+        if not price_text:
+            price_text = 'Не указана'
+        else:
+            price_text = price_text.replace('\xa0', '').replace('\\xa', '')
 
-    list_of_objects = []
+        # Первое вхождение УНП — оператор (БУТБ), второе — заказчик
+        payer_account_num_text = (
+            _extract_span_value(soup, 'УНП', occurrence=1)
+            or _extract_span_value(soup, 'УНП', occurrence=0)
+            or 'Не найдено'
+        )
 
-    html_content = await page.content()
+        return [
+            register_text,
+            name_company_text,
+            date_text,
+            name_purchase_text,
+            price_text,
+            payer_account_num_text,
+            'No',
+        ]
+    except Exception as e:
+        print(f'[BUTB] Ошибка парсинга карточки {page.url}: {e}')
+        return None
+
+
+def _step(page: Page, keyword: str, date_from: str, date_to: str) -> str:
+    """Открывает реестр закупок BUTB и выполняет поиск по ключевому слову и диапазону дат."""
+    page.goto(REESTR_URL, wait_until='domcontentloaded', timeout=30000)
+    try:
+        page.wait_for_selector("tbody.ui-datatable-data a[id^='fra:reestrAu:']", state='attached', timeout=15000)
+    except Exception:
+        pass
+
+    prev_first = _get_first_result_text(page)
+
+    expand_link = page.get_by_role('link', name='Раскрыть форму поиска')
+    if expand_link.count() and expand_link.is_visible():
+        expand_link.click()
+
+    page.wait_for_selector('text="УНП заказчика (организатора)"', state='attached', timeout=15000)
+    html_content = page.content()
     soup = BeautifulSoup(html_content, 'html.parser')
+    subject_span = soup.find(lambda tag: tag.name == 'span' and tag.text == 'Предмет закупки')
+    if subject_span is None or subject_span.find_parent('span') is None:
+        raise RuntimeError('Не найдено поле «Предмет закупки» на странице BUTB.')
+    input_name = subject_span.find_parent('span').find_all('input')[0].attrs['name']
 
-    register = soup(text='Регистрационный номер')
-    register_tr = register[0].find_parent('div')
-    register_all_span = register_tr.find_all('span')
-    register_index = await index_span(register_all_span, 'Регистрационный номер')
-    register_text = register_all_span[register_index + 1].text
-    list_of_objects.append(register_text)
+    subject_input = page.locator(f'input[name="{input_name}"]')
+    subject_input.click()
+    subject_input.fill(keyword)
 
-    name_company = soup(text='Полное наименование')
-    name_company_tr = name_company[1].find_parent('div')
-    name_company_all_span = name_company_tr.find_all('span')
-    name_company_index = await index_span(name_company_all_span, 'Полное наименование')
-    name_company_text = name_company_all_span[name_company_index + 1].text
-    list_of_objects.append(name_company_text)
+    date1 = page.locator('input[name="fra\\:date1"]')
+    date1.click()
+    date1.fill(date_from)
 
-    date = soup(text='Дата размещения приглашения')
-    date_tr = date[0].find_parent('div')
-    date_all_span = date_tr.find_all('span')
-    date_index = await index_span(date_all_span, 'Дата размещения приглашения')
-    date_text = date_all_span[date_index + 1].text
-    list_of_objects.append(date_text)
+    date2 = page.locator('input[name="fra\\:date2"]')
+    date2.click()
+    date2.fill(date_to)
 
-    name_purchase = soup(text='Наименование закупки')
-    name_purchase_tr = name_purchase[0].find_parent('div')
-    name_purchase_all_span = name_purchase_tr.find_all('span')
-    name_purchase_index = await index_span(name_purchase_all_span, 'Наименование закупки')
-    name_purchase_text = name_purchase_all_span[name_purchase_index + 1].text
-    list_of_objects.append(name_purchase_text)
-
-    price = soup(text='Предельная cтоимость закупки')
-    text_price = 'Предельная cтоимость закупки'
-    if len(price) == 0:
-        price = soup(text='Ориентировочная cтоимость закупки')
-        text_price = 'Ориентировочная cтоимость закупки'
-    price_tr = price[0].find_parent('div')
-    price_all_span = price_tr.find_all('span')
-    price_index = await index_span(price_all_span, text_price)
-    price_text = price_all_span[price_index + 1].text
-    price_text = price_text.replace("\xa0", "").replace("\\xa", "")
-    list_of_objects.append(price_text)
-
-    payer_account_num = soup(text='УНП')
-    payer_account_num_tr = payer_account_num[1].find_parent('div')
-    payer_account_num_all_span = payer_account_num_tr.find_all('span')
-    payer_account_num_index = await index_span(payer_account_num_all_span, 'УНП')
-    payer_account_num_text = payer_account_num_all_span[payer_account_num_index + 1].text
-    list_of_objects.append(payer_account_num_text)
-
-    location = soup(text='Место нахождения')
-    location_tr = location[0].find_parent('div')
-    location_all_span = location_tr.find_all('span')
-    location_index = await index_span(location_all_span, 'Место нахождения')
-    location_text = location_all_span[location_index].text
-    list_of_objects.append(location_text)
-
-    return (page, list_of_objects)
+    _wait_for_search_results(page, prev_first)
+    return _get_first_result_text(page)
 
 
+class ButbJobManager(BaseJobManager):
+    """Управляет фоновой задачей парсинга BUTB, прогрессом и отменой."""
 
-async def step(page: Page, keyword: str) -> Page:
-    """Функция перехода на страницу предметов."""
-    await page.goto("https://zakupki.butb.by/auctions/reestrauctions.html")
-    await page.get_by_role("link", name="Раскрыть форму поиска").click()
-    await page.wait_for_selector('text="УНП заказчика (организатора)"', state='attached')
-    html_content = await page.content()
-    soup = BeautifulSoup(html_content, 'html.parser')
-    input_id = soup.find(lambda tag: tag.name == 'span' and tag.text == 'Предмет закупки').find_parent('tr').find_all('input')[0].attrs
-    await page.locator(f"input[name='{input_id['name']}']").click()
-    await page.locator(f"input[name='{input_id['name']}']").fill(keyword)
-    await page.locator("input[name=\"fra\\:date1\"]").click()
-    await page.locator("input[name=\"fra\\:date1\"]").fill(yesterday)
-    await page.locator("input[name=\"fra\\:date2\"]").click()
-    await page.locator("input[name=\"fra\\:date2\"]").fill(today)
-    await page.get_by_role("button", name="Искать").click()
+    provider_name = 'BUTB'
 
-    return page
+    def _save_item_incrementally(self, keyword: str, list_element: list) -> bool:
+        """Сохраняет новую закупку BUTB в SQLite сразу при обнаружении."""
+        close_old_connections()
+        try:
+            reg_id = list_element[0]
+            if ParserDelete.objects.filter(id_purchase=reg_id).exists():
+                return False
+            if Parser.objects.filter(id_purchase=reg_id).exists():
+                return False
 
-async def run() -> list[dict[str, list[any]]]:
-    """Функция парсинга"""
-    global list_of_keywords
-    result = []
-    async with async_playwright() as playwright:
-        for keyword in keywords:
-            browser = await playwright.chromium.launch(headless=True)
-            context = await browser.new_context()
-            page = await context.new_page()
-            user_agent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/65.0.3312.0 Safari/537.36'
+            Parser.objects.create(
+                keyword=keyword,
+                id_purchase=reg_id,
+                name_company=list_element[1],
+                date=list_element[2],
+                name_purchase=list_element[3],
+                price=list_element[4],
+                payer_number=list_element[5],
+                location=list_element[6],
+                forecast='Нету',
+            )
 
-            await page.set_extra_http_headers({'User-Agent': user_agent})
+            self._append_saved_item({
+                'keyword': keyword,
+                'id_purchase': reg_id,
+                'name_company': list_element[1],
+                'name_purchase': list_element[3],
+                'date': list_element[2],
+                'price': list_element[4],
+                'payer_number': list_element[5],
+                'location': list_element[6],
+                'forecast': 'Нету',
+            })
+            return True
+        except Exception as e:
+            print(f'[BUTB] Ошибка сохранения в БД: {e}')
+            return False
+        finally:
+            close_old_connections()
 
-            keyword_dict = {keyword: []}
-            page = await step(page, keyword)
+    def _run_worker(
+        self,
+        results: list,
+        active_keywords: list[str],
+        date_from: str,
+        date_to: str,
+        headless: bool = True,
+        **kwargs,
+    ) -> None:
+        global id_purchase_list, list_of_keywords
 
-            while True:
-                page, a_href_page_find = await check_page(page)
-                if len(a_href_page_find) == 0:
-                    break
+        skip_ids = _get_existing_ids()
+        id_purchase_list = list(skip_ids)
+        seen_ids: set[str] = set()
+        keyword_results: list[dict[str, list]] = []
+        total_kw = len(active_keywords)
 
-                for a_href in a_href_page_find:
-                    html_content = await page.content()
-                    soup = BeautifulSoup(html_content, 'html.parser')
+        self._update(
+            total_keywords=total_kw,
+            stage='Запуск браузера и открытие zakupki.butb.by...',
+        )
 
-                    element_id = a_href['id'].replace(':', '\\:').replace('\u0000', '')
-                    element = await page.query_selector(f'#{element_id}')
-                    await element.click()
+        with sync_playwright() as playwright:
+            with ExitStack() as stack:
+                browser, channel = launch_browser(playwright, headless=headless, log_prefix='[BUTB]')
+                stack.callback(safe_close, browser)
+                context = browser.new_context(
+                    locale='ru-RU',
+                    timezone_id='Europe/Minsk',
+                    viewport={'width': 1366, 'height': 768},
+                )
+                stack.callback(safe_close, context)
+                context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+                page = context.new_page()
+                if headless:
+                    apply_headless_ua_cleanup(context, page, log_prefix='[BUTB]')
 
-                    await page.wait_for_url('https://zakupki.butb.by/auctions/viewinvitation.html')
+                print(
+                    f'[BUTB] Старт фоновой задачи: браузер={channel}, '
+                    f'ключевых слов={total_kw}, период={date_from}..{date_to}'
+                )
 
-                    html_content = await page.content()
-                    soup = BeautifulSoup(html_content, 'html.parser')
+                for kw_idx, keyword in enumerate(active_keywords):
+                    if self.is_cancelled():
+                        list_of_keywords = keyword_results
+                        self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                        return
 
-                    page, list_element = await parse_a_href(page)
-                    print(list_element)
-                    keyword_dict[keyword].append(list_element)
+                    kw_start = 1.0 + (kw_idx / max(total_kw, 1)) * 98.0
+                    kw_end = 1.0 + ((kw_idx + 1) / max(total_kw, 1)) * 98.0
+                    keyword_dict = {keyword: []}
 
-                    await page.goto("https://zakupki.butb.by/auctions/reestrauctions.html")
+                    self._update(
+                        current_keyword=keyword,
+                        completed_keywords=kw_idx,
+                        progress_percent=kw_start,
+                        stage=f'Поиск на сервере ({kw_idx + 1}/{total_kw}): «{keyword}»',
+                    )
 
-            result.append(keyword_dict)
-            await context.close()
-            await browser.close()
-    list_of_keywords = result
-    return result
+                    try:
+                        current_first = _step(page, keyword, date_from, date_to)
+
+                        for page_num in range(MAX_PAGES_PER_KEYWORD):
+                            if self.is_cancelled():
+                                list_of_keywords = keyword_results
+                                self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                                return
+
+                            a_href_page_find, has_next = _check_page(page, skip_ids, seen_ids)
+                            if not a_href_page_find:
+                                break
+
+                            is_last_page = (not has_next) or (page_num + 1 >= MAX_PAGES_PER_KEYWORD)
+                            with self._lock:
+                                page_base = max(self._state['progress_percent'], kw_start)
+                            page_target = (
+                                kw_start + 0.85 * (kw_end - kw_start)
+                                if is_last_page
+                                else min(kw_start + 0.80 * (kw_end - kw_start), page_base + len(a_href_page_find) * 1.1)
+                            )
+
+                            for idx, a_href in enumerate(a_href_page_find):
+                                if self.is_cancelled():
+                                    list_of_keywords = keyword_results
+                                    self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                                    return
+
+                                raw_id = (a_href.get('id') or '').replace('\u0000', '')
+                                if not raw_id:
+                                    continue
+
+                                locator = page.locator(f'[id="{raw_id}"]')
+                                if locator.count() == 0:
+                                    continue
+
+                                frac = (idx + 0.5) / len(a_href_page_find)
+                                card_pct = page_base + frac * max(0.0, page_target - page_base)
+                                with self._lock:
+                                    next_processed = self._state['processed_urls'] + 1
+
+                                self._update(
+                                    current_keyword=keyword,
+                                    processed_urls=next_processed,
+                                    progress_percent=card_pct,
+                                    stage=f'«{keyword}»: стр. {page_num + 1}, карточка {idx + 1}/{len(a_href_page_find)}',
+                                )
+
+                                try:
+                                    locator.click()
+                                    page.wait_for_url(VIEW_URL, timeout=15000)
+                                    page.wait_for_timeout(300)
+                                    list_element = _parse_a_href(page)
+
+                                    if list_element:
+                                        reg_id = list_element[0]
+                                        if reg_id not in seen_ids and reg_id not in skip_ids:
+                                            seen_ids.add(reg_id)
+                                            keyword_dict[keyword].append(list_element)
+                                            results.append({'keyword': keyword, 'item': list_element})
+                                            saved = self._save_item_incrementally(keyword, list_element)
+                                            with self._lock:
+                                                saved_total = self._state['new_saved_items']
+                                            self._update(
+                                                found_items=len(results),
+                                                stage=(
+                                                    f'«{keyword}»: найдена и сохранена закупка ({saved_total})'
+                                                    if saved
+                                                    else f'«{keyword}»: обработана карточка {idx + 1}/{len(a_href_page_find)}'
+                                                ),
+                                            )
+                                except Exception as e:
+                                    print(f'[BUTB] Ошибка перехода по ссылке {raw_id}: {e}')
+
+                                if self.is_cancelled():
+                                    list_of_keywords = keyword_results
+                                    self._finalize('cancelled', results, 'Задача остановлена пользователем.')
+                                    return
+
+                                # Возврат назад сохраняет результаты поиска в JSF-сессии
+                                try:
+                                    page.go_back(wait_until='domcontentloaded', timeout=15000)
+                                    page.wait_for_timeout(500)
+                                    first_after_back = _get_first_result_text(page)
+                                    if not first_after_back or first_after_back != current_first:
+                                        current_first = _step(page, keyword, date_from, date_to)
+                                except Exception:
+                                    current_first = _step(page, keyword, date_from, date_to)
+
+                            if is_last_page:
+                                break
+
+                            # Переход на следующую страницу пагинатора
+                            next_locator = page.locator('.ui-paginator-next:not(.ui-state-disabled)')
+                            if next_locator.count() == 0:
+                                break
+                            prev_first = current_first
+                            try:
+                                with page.expect_response(
+                                    lambda r: 'reestrauctions.html' in r.url and r.request.method == 'POST',
+                                    timeout=15000,
+                                ):
+                                    next_locator.click()
+                            except Exception:
+                                try:
+                                    next_locator.click()
+                                except Exception:
+                                    break
+                            try:
+                                page.wait_for_function(
+                                    """(prevFirst) => {
+                                        const a = document.querySelector("tbody.ui-datatable-data a[id^='fra:reestrAu:']");
+                                        return !a || a.textContent.trim() !== prevFirst;
+                                    }""",
+                                    arg=prev_first,
+                                    timeout=10000,
+                                )
+                            except Exception:
+                                pass
+                            page.wait_for_timeout(500)
+                            current_first = _get_first_result_text(page)
+                    except Exception as e:
+                        print(f'[BUTB] Ошибка при обработке ключевого слова "{keyword}": {e}')
+
+                    keyword_results.append(keyword_dict)
+                    self._update(
+                        completed_keywords=kw_idx + 1,
+                        progress_percent=kw_end,
+                    )
+
+                list_of_keywords = keyword_results
+
+        saved_total = self.get_status()['new_saved_items']
+        self._finalize(
+            'completed',
+            results,
+            f'Готово: обработано {total_kw} ключевых слов, новых закупок сохранено: {saved_total}.',
+        )
+
+
+job_manager = ButbJobManager()
+
+
+def start_background_job(
+    date_from: str | None = None,
+    date_to: str | None = None,
+    search_keywords: list[str] | None = None,
+    headless: bool | None = None,
+) -> tuple[bool, dict]:
+    """Запускает фоновый парсинг BUTB и возвращает (started, status)."""
+    if date_from is None or date_to is None:
+        today_val, yesterday_val = settings.Settings().date_date()
+        date_to = date_to or today_val
+        date_from = date_from or yesterday_val
+    active_headless = is_truthy_env('BUTB_HEADLESS', 'true') if headless is None else headless
+    return job_manager.start_job(
+        search_keywords=search_keywords,
+        date_from=date_from,
+        date_to=date_to,
+        headless=active_headless,
+    )
+
+
+def get_job_status() -> dict:
+    """Возвращает текущее состояние фоновой задачи BUTB."""
+    return job_manager.get_status()
+
+
+def cancel_background_job() -> tuple[bool, dict]:
+    """Останавливает текущую фоновую задачу BUTB."""
+    return job_manager.cancel_job()
+
 
 def run_programm():
-    """Функция запуска парсера."""
-    global id_purchase_list
+    """Функция синхронного запуска парсера (совместимость)."""
+    global id_purchase_list, list_of_keywords
 
-    db: ParserDelete = ParserDelete.objects.all()
-    id_purchase_list = [obj.id_purchase for obj in db]
-
-    def run_async_code() -> list[dict[str, list[any]]]:
-        """Функция для асинхронного запуска парсера."""
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        result = loop.run_until_complete(run())
-        loop.close()
-        return result
-
-    thread = Thread(target=run_async_code)
-    thread.start()
-    thread.join()
-
-    return list_of_keywords
+    today_val, yesterday_val = settings.Settings().date_date()
+    id_purchase_list = list(_get_existing_ids())
+    started, _ = start_background_job(date_from=yesterday_val, date_to=today_val)
+    if started and job_manager._thread is not None:
+        job_manager._thread.join()
+    return list(list_of_keywords)

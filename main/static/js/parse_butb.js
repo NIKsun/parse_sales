@@ -1,4 +1,3 @@
-
 $(document).ready(function() {
 
   let table = $('#table').DataTable({
@@ -10,9 +9,8 @@ $(document).ready(function() {
         {title: 'УНП'},
         {title: "Предмет"},
         {title: "Регистрационный номер"},
-        {title: "Дата"},
         {title: "Цена"},
-        {title: "Прогноз"},
+        {title: "Дата"},
     ],
     dom: 'Bfrtip',
     select: {
@@ -23,14 +21,17 @@ $(document).ready(function() {
     buttons: [
         {
             text: 'Delete',
+            name: 'delete',
             className: 'button-table',
+            enabled: false,
             action: function (e, dt, node, config) {
                 let selectedIds = [];
                 let selectedRows = dt.rows({selected: true}).nodes();
                 selectedRows.each(function(row) {
                     let tdElement = row.querySelector('td[data-id_purchase]');
-                    let rowId = tdElement.getAttribute('data-id_purchase');
-                    selectedIds.push(rowId);
+                    if (tdElement) {
+                        selectedIds.push(tdElement.getAttribute('data-id_purchase'));
+                    }
                 });
                 deleteFunction(selectedIds);
             }
@@ -43,41 +44,46 @@ $(document).ready(function() {
             }
         },
         {
-            text: 'Завершить',
+            text: 'Скопировать',
+            name: 'copy',
             className: 'button-table',
+            enabled: false,
+            action: function (e, dt, node, config) {
+                window.ParserTableActions.copyRows(node, config, dt.rows({selected: true, order: 'applied'}));
+            }
+        },
+        {
+            text: 'Скопировать всё',
+            name: 'copyAll',
+            className: 'button-table',
+            action: function (e, dt, node, config) {
+                window.ParserTableActions.copyRows(node, config, dt.rows({order: 'applied'}));
+            }
+        },
+        {
+            text: 'Завершить',
+            name: 'complete',
+            className: 'button-table',
+            enabled: false,
             action: function (e, dt, node, config){
-
                 let selectedIds = [];
                 let selectedRows = dt.rows({selected: true}).nodes();
                 selectedRows.each(function(row) {
                     let tdElement = row.querySelector('td[data-id_purchase]');
-                    let rowId = tdElement.getAttribute('data-id_purchase');
-                    selectedIds.push(rowId);
+                    if (tdElement) {
+                        selectedIds.push(tdElement.getAttribute('data-id_purchase'));
+                    }
                 });
                 completeFunction(selectedIds);
             }
         },
-        {
-            text: 'Старт',
-            className: 'button-table',
-            action: function (e, dt, node, config){
-                start();
-            }
-        },
-        {
-            text: 'Старт ИИ',
-            className: 'button-table',
-            action: function (e, dt, node, config){
-                startAi();
-            }
-        },
     ]
-});
+  });
 
-function step(item){
+  const updateSelectionButtons = window.ParserTableActions.trackSelection(table, ['delete', 'copy', 'complete']);
 
+  function step(item){
     let row = document.createElement('tr');
-
 
     let nameCompanyCell = document.createElement('td');
     nameCompanyCell.setAttribute('data-name_company', item.name_company);
@@ -99,30 +105,33 @@ function step(item){
     idPurchaseCell.textContent = item.id_purchase;
     row.appendChild(idPurchaseCell);
 
+    let priceCell = document.createElement('td');
+    priceCell.setAttribute('data-price', item.price);
+    priceCell.textContent = item.price;
+    row.appendChild(priceCell);
 
     let dateCell = document.createElement('td');
     dateCell.setAttribute('data-date', item.date);
     dateCell.textContent = item.date;
     row.appendChild(dateCell);
 
-
-    let priceCell = document.createElement('td');
-    priceCell.setAttribute('data-price', item.price);
-    priceCell.textContent = item.price;
-    row.appendChild(priceCell);
-
-
-    let forecastCell = document.createElement('td');
-    forecastCell.setAttribute('data-forecast', item.forecast);
-    forecastCell.textContent = item.forecast;
-    row.appendChild(forecastCell);
-
     return row;
+  }
 
-}
+  let jobPanel = null;
+  if (window.ParserJobPanel) {
+    jobPanel = window.ParserJobPanel.createJobPanel({
+      panelSelector: '#butb-panel',
+      tableSelector: '#table',
+      startUrl: '/data_butb/',
+      statusUrl: '/status_butb/',
+      cancelUrl: '/cancel_butb/',
+      getItemKey: function(item) { return item.id_purchase; },
+      buildRow: step,
+    });
+  }
 
-
-function completeFunction(id_list){
+  function completeFunction(id_list){
    $.ajax({
         url: "/complete_butb/",
         type: "POST",
@@ -132,18 +141,22 @@ function completeFunction(id_list){
         dataType: "json",
         success: function(response) {
             table.clear();
+            let remainingIds = [];
             response.parser.forEach(function(item) {
-                row = step(item);
-
+                let row = step(item);
+                remainingIds.push(item.id_purchase);
                 table.row.add(row);
             });
             table.draw();
+            updateSelectionButtons();
+            if (jobPanel) {
+                jobPanel.resetSeenKeys(remainingIds);
+            }
         }
     });
-};
+  }
 
-
-function deleteFunction(id_list) {
+  function deleteFunction(id_list) {
     $.ajax({
         url: "/delete_butb/",
         type: "POST",
@@ -153,72 +166,33 @@ function deleteFunction(id_list) {
         dataType: "json",
         success: function(response) {
             table.clear().draw();
-
+            let remainingIds = [];
             response.parser.forEach(function(item) {
-                row = step(item);
-
+                let row = step(item);
+                remainingIds.push(item.id_purchase);
                 table.row.add(row);
             });
             table.draw();
+            updateSelectionButtons();
+            if (jobPanel) {
+                jobPanel.resetSeenKeys(remainingIds);
+            }
         },
     });
-}
+  }
 
-function deleteAllFunction() {
+  function deleteAllFunction() {
     $.ajax({
         url: "/delete_all_butb/",
         type: "GET",
         dataType: "json",
         success: function(response) {
-            table.clear();
-            table.draw();
+            table.clear().draw();
+            if (jobPanel) {
+                jobPanel.resetSeenKeys([]);
+            }
         }
     });
-}
-
-
-function start() {
-    $.ajax({
-        url: '/data_butb/',
-        type: 'POST',
-        success: function(response) {
-            let table = $('#table').DataTable();
-            table.clear();
-
-            response.parser.forEach(function(item) {
-                row = step(item);
-
-                table.row.add(row);
-            });
-
-            table.draw();
-
-        }
-    });
-}
-
-
-function startAi(){
-    $.ajax({
-        url: "/ai_start_butb/",
-        type: "POST",
-        success: function(response) {
-            table.clear();
-            response.parser.forEach(function(item) {
-
-                row = step(item);
-
-                table.row.add(row);
-            });
-            table.draw();
-        }
-    });
-}
+  }
 
 });
-
-
-
-
-
-

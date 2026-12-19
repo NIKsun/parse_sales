@@ -1,4 +1,38 @@
+# Virtual environments
 /venv
+.venv/
+venv/
+ENV/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Database
 db.sqlite3
-/main/parsers/keywords.txt
-/main/parsers/keywords_test
+*.sqlite3
+
+# Server logs
+/logs/
+
+# Local parser test keyword files
+/main/parsers/keywords_test.txt
+
+# IDEs & editors
+.idea/
+.vscode/
+.zcode/
+*.swp
+
+# OS / Windows artifacts
+*.lnk
+Thumbs.db
+.DS_Store
