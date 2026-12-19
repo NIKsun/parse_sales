@@ -23,6 +23,10 @@ db.sqlite3
 # Server logs
 /logs/
 
+# Self-update ("Обновить" button): state file and backups of replaced files
+/.father_help_update.json
+/backups/
+
 # Local parser test keyword files
 /main/parsers/keywords_test.txt
 

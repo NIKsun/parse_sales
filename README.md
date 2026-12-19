@@ -24,6 +24,7 @@ Scraped tenders are stored in SQLite via Django ORM, displayed in interactive Da
 father_help/
 ├── father_help/             # Django project settings, root URLs, WSGI/ASGI
 │   ├── logging_setup.py     # Per-run log file in logs/, console-output mirror, log download view
+│   ├── self_update.py       # "Обновить" button: updates project files from the GitHub repository
 ├── main/                    # Core Django application
 │   ├── models.py            # Parser/ParserDelete (BUTB), ParserZaku/ParserZakuDelete, ParserIce/ParserIceDelete
 │   ├── views.py             # Dashboard view and JSON AJAX endpoints
@@ -94,6 +95,7 @@ cp .env.example .env
 - `ICETRADE_TARGET_DURATION_MIN` — default target duration of a background IceTrade scraping run in minutes (default `60`; editable in the UI before starting a run; set `0` for fast mode without long anti-WAF pauses).
 - `ICETRADE_MIN_DELAY_SEC` / `ICETRADE_MAX_DELAY_SEC` — min/max pause bounds between requests (default `20` / `110`).
 - `ICETRADE_HEADLESS` — run browser headless (`true` by default).
+- `FATHER_HELP_UPDATE_REPO` / `FATHER_HELP_UPDATE_BRANCH` — GitHub repository and branch the "Обновить" button updates the server's files from (default `NIKsun/parse_sales`, branch `main`).
 
 For Goszakupki AI classification (`main/ai_assistent/run_zaku.py`), also set:
 
@@ -127,6 +129,7 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 | `/ai_start/` | Goszakupki | Run AI relevance forecast on active Goszakupki tenders |
 | `/admin/` | All | Django Admin interface |
 | `/logs/download/` | All | Download the log file of the current server run ("Скачать логи" button on the dashboard) |
+| `/update/`, `/update/status/` | All | Start updating the server's files from GitHub (`NIKsun/parse_sales`, branch `main`) in the background, or poll the state of that update ("Обновить" button on the dashboard) |
 
 ## Logging
 
@@ -141,6 +144,19 @@ The file mirrors everything the server prints to the console (`print()` output o
 ```
 
 The current log can be downloaded with the "Скачать логи" button at the top of the dashboard. The log file path can also be set explicitly with the `FATHER_HELP_LOG_FILE` environment variable (it is passed to the autoreload child process automatically).
+
+## Updating the Server from GitHub
+
+The "Обновить" button in the top bar brings the project files on the machine running the server up to date with the GitHub repository (`NIKsun/parse_sales`, branch `main`; override with `FATHER_HELP_UPDATE_REPO` / `FATHER_HELP_UPDATE_BRANCH` in `.env`):
+
+1. The ZIP archive of the branch is downloaded (`https://github.com/<repo>/archive/refs/heads/<branch>.zip`) and compared with the project directory; text files are compared ignoring CRLF/LF differences. If nothing differs, the server answers that the files are already up to date and writes nothing.
+2. Every file that is about to be replaced or removed is first saved to `backups/father_help_<date>_<time>.zip` (git-ignored). Local data is never touched: `db.sqlite3`, `.env`, `logs/`, `venv/`, `.git/`, IDE folders.
+3. The files are replaced; files installed by a previous update that have disappeared from the repository are removed. If models or migrations changed, `python manage.py migrate --noinput` is run (a snapshot of the database is added to the same backup first).
+4. A server started with `python manage.py runserver` (autoreload) restarts by itself and the page reloads; without autoreload the button asks you to restart the server.
+
+The update is refused while a parser job is running, because the restart would kill it. The result of the last update (including the list of installed files) is kept in `.father_help_update.json` (git-ignored), so the page can show it after the restart.
+
+On a development checkout with uncommitted edits the button overwrites those files with the GitHub versions — the confirmation dialog warns about it; commit and push first, or don't use the button there.
 
 ## Notes & Known Limitations
 

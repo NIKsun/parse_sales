@@ -20,6 +20,7 @@ Main
 
 <script type="text/javascript" src="{% static 'js/table_actions.js' %}?v=20261219_13"></script>
 <script type="text/javascript" src="{% static 'js/job_panel.js' %}?v=20261219_7"></script>
+<script type="text/javascript" src="{% static 'js/update_panel.js' %}?v=20261219_2"></script>
 <script type="text/javascript" src="{% static 'js/parse_butb.js' %}?v=20261219_10"></script>
 <script type="text/javascript" src="{% static 'js/parse_zaku.js' %}?v=20261219_11"></script>
 <script type="text/javascript" src="{% static 'js/ai/ai_zaku.js' %}"></script>
@@ -32,7 +33,11 @@ Main
 
 {% block content %}
 
-<div class="logs-bar">
+<div class="logs-bar" id="update-bar" data-csrf="{{ csrf_token }}"
+     data-update-url="{% url 'update_start' %}" data-status-url="{% url 'update_status' %}">
+    <button type="button" class="ice-btn ice-btn-logs js-update-btn"
+            title="Заменить файлы сервера актуальными версиями из GitHub. Изменённые файлы сохраняются в папку backups/, база данных и .env не трогаются.">Обновить</button>
+    <span class="js-update-status"></span>
     <a class="ice-btn ice-btn-logs" href="{% url 'download_logs' %}" download
        title="Лог текущего запуска сервера. Новый файл создаётся при каждом запуске сервера.">Скачать логи</a>
     <span class="logs-bar-hint">лог текущего запуска сервера</span>
