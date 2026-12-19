@@ -77,15 +77,7 @@ playwright install chromium
 
 ### 3. Configure search keywords
 
-The parsers read search queries (one keyword per line, UTF-8) from `main/parsers/keywords.txt`, which is excluded from Git via `.gitignore`.
-
-Create it from the example template before running the server:
-
-```bash
-cp main/parsers/keywords.example.txt main/parsers/keywords.txt
-```
-
-Then edit `main/parsers/keywords.txt` with the keywords you want to track.
+The parsers read search queries (one keyword per line, UTF-8) from `main/parsers/keywords.txt`. Edit `main/parsers/keywords.txt` to customize the tracked keywords (a sample template is also available in `main/parsers/keywords.example.txt`).
 
 ### 4. Configure environment variables (optional)
 
