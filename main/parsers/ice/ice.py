@@ -19,7 +19,11 @@ from main.models import ParserIce, ParserIceDelete
 BLOCK_RETRY_DELAYS = (120, 300)
 DEFAULT_TARGET_DURATION_MIN = 60.0
 DEFAULT_MIN_DELAY_SEC = 20.0
+ADAPTIVE_MIN_DELAY_SEC = 5.0
 DEFAULT_MAX_DELAY_SEC = 110.0
+FAST_MODE_DELAY_RANGE = (2.0, 5.0)
+DEFAULT_REQUEST_OVERHEAD_SEC = 3.8
+FAST_REQUEST_OVERHEAD_SEC = 1.8
 DEFAULT_SEARCH_MODE = 'local'
 DEFAULT_MAX_LOCAL_PAGES = 15
 VALID_SEARCH_MODES = ('local', 'server')
@@ -100,16 +104,21 @@ def _get_ice_config() -> dict:
     except ValueError:
         target_duration_min = DEFAULT_TARGET_DURATION_MIN
 
-    min_raw = os.environ.get('ICETRADE_MIN_DELAY_SEC', str(DEFAULT_MIN_DELAY_SEC)).strip()
+    min_env_val = os.environ.get('ICETRADE_MIN_DELAY_SEC', '').strip()
+    explicit_min_delay = bool(min_env_val)
+    min_raw = min_env_val or str(DEFAULT_MIN_DELAY_SEC)
     max_raw = os.environ.get('ICETRADE_MAX_DELAY_SEC', str(DEFAULT_MAX_DELAY_SEC)).strip()
     try:
         min_delay_sec = max(1.0, float(min_raw))
     except ValueError:
         min_delay_sec = DEFAULT_MIN_DELAY_SEC
+        explicit_min_delay = False
     try:
         max_delay_sec = max(min_delay_sec, float(max_raw))
     except ValueError:
         max_delay_sec = max(min_delay_sec, DEFAULT_MAX_DELAY_SEC)
+
+    adaptive_floor_sec = min_delay_sec if explicit_min_delay else min(min_delay_sec, ADAPTIVE_MIN_DELAY_SEC)
 
     headless_raw = os.environ.get('ICETRADE_HEADLESS', 'true').strip().lower()
     headless = headless_raw not in ('0', 'false', 'no', 'off')
@@ -127,6 +136,7 @@ def _get_ice_config() -> dict:
         'proxy_url': proxy_raw,
         'target_duration_min': target_duration_min,
         'min_delay_sec': min_delay_sec,
+        'adaptive_floor_sec': adaptive_floor_sec,
         'max_delay_sec': max_delay_sec,
         'headless': headless,
         'search_mode': search_mode,
@@ -174,16 +184,20 @@ def _is_blocked_response(status: int, url: str, html: str) -> bool:
         return True
 
     html_lower = html.lower()
-    if len(html) < 2000 and any(
+    has_normal_page = any(
         marker in html_lower
-        for marker in ('forbidden', 'transaction id:', 'hosterguard', 'доступ ограничен', 'превышен лимит')
-    ):
-        return True
+        for marker in ('auctions-list', 'af-title', 'af-customer_data', 'icetrade.by-главная')
+    )
 
-    if 'auctions-list' not in html and 'af-title' not in html and 'af-customer_data' not in html:
+    if not has_normal_page:
+        if len(html) < 5000 and any(
+            marker in html_lower
+            for marker in ('forbidden', 'transaction id:', 'hosterguard', 'доступ ограничен', 'превышен лимит')
+        ):
+            return True
         if any(
             marker in html_lower
-            for marker in ('verifycaptcha', 'g-recaptcha', 'проверка безопасности', 'captcha')
+            for marker in ('проверка безопасности', 'class="g-recaptcha"', 'id="hosterguard')
         ):
             return True
 
@@ -195,11 +209,15 @@ def _extract_customer_info(soup: BeautifulSoup) -> tuple[str, str]:
     name_company = 'Не найдено'
     payer_number = 'Не найдено'
 
-    customer_tr = soup.find('tr', class_='af af-customer_data')
+    customer_tr = soup.select_one('tr.af.af-customer_data') or soup.find('tr', class_='af-customer_data')
     if not customer_tr:
         return name_company, payer_number
 
     td = customer_tr.find('td', class_='afv')
+    if not td:
+        tds = customer_tr.find_all('td')
+        if len(tds) > 1:
+            td = tds[1]
     if not td:
         return name_company, payer_number
 
@@ -208,7 +226,7 @@ def _extract_customer_info(soup: BeautifulSoup) -> tuple[str, str]:
     if not info_lines:
         return name_company, payer_number
 
-    name_company = info_lines[0]
+    name_company = ' '.join(info_lines[0].split())
 
     for line in info_lines[1:]:
         unp_match = re.search(r'(?:УНП\s*[:№]?\s*)?(\d{9})\b', line, re.IGNORECASE)
@@ -217,9 +235,21 @@ def _extract_customer_info(soup: BeautifulSoup) -> tuple[str, str]:
             break
 
     if payer_number == 'Не найдено' and len(info_lines) > 2:
-        payer_number = info_lines[2]
+        payer_number = ' '.join(info_lines[2].split())
 
     return name_company, payer_number
+
+
+def _extract_row_value(tr) -> str:
+    """Возвращает нормализованный текст ячейки значения (td.afv или второй td) в строке карточки."""
+    val_td = tr.find('td', class_='afv')
+    if not val_td:
+        tds = tr.find_all('td')
+        if len(tds) > 1:
+            val_td = tds[1]
+    if not val_td:
+        return ''
+    return ' '.join(val_td.get_text(' ', strip=True).split())
 
 
 def _parse_detail_html(html: str, link: str, keyword: str) -> dict | None:
@@ -232,25 +262,25 @@ def _parse_detail_html(html: str, link: str, keyword: str) -> dict | None:
     name_company, payer_number = _extract_customer_info(soup)
 
     price = 'Не найдена'
-    price_tr = soup.find('tr', class_='af af-currency')
-    if price_tr and 'стоимость закупки' in price_tr.text.lower():
-        tds = price_tr.find_all('td')
-        if len(tds) > 1:
-            price = tds[1].text.strip()
+    price_tr = soup.select_one('tr.af.af-currency') or soup.find('tr', class_='af-currency')
+    if price_tr:
+        val = _extract_row_value(price_tr)
+        if val:
+            price = val
 
     date_purchase = 'Не найдена'
-    date_tr = soup.find('tr', class_='af af-created')
-    if date_tr and 'Дата размещения' in date_tr.text:
-        tds = date_tr.find_all('td')
-        if len(tds) > 1:
-            date_purchase = tds[1].text.strip()
+    date_tr = soup.select_one('tr.af.af-created') or soup.find('tr', class_='af-created')
+    if date_tr:
+        val = _extract_row_value(date_tr)
+        if val:
+            date_purchase = val
 
     main_name_purchase = 'Не найдено'
-    title_tr = soup.find('tr', class_='af af-title')
+    title_tr = soup.select_one('tr.af.af-title') or soup.find('tr', class_='af-title')
     if title_tr:
-        title_td = title_tr.find('td', class_='afv')
-        if title_td:
-            main_name_purchase = title_td.text.strip()
+        val = _extract_row_value(title_tr)
+        if val:
+            main_name_purchase = val
 
     return {
         'keyword': keyword,
@@ -299,7 +329,7 @@ def _extract_total_count(soup: BeautifulSoup) -> int | None:
 
 def _extract_listing_tenders(soup: BeautifulSoup) -> list[tuple[str, str]]:
     """Возвращает список (full_url, title) из таблицы результатов поиска icetrade.by."""
-    table_link = soup.find('table', class_='auctions w100')
+    table_link = soup.select_one('table.auctions.w100') or soup.find('table', class_='auctions')
     if not table_link:
         return []
 
@@ -496,23 +526,45 @@ def _simulate_human_activity(page) -> None:
         pass
 
 
+def _estimate_local_cards(found_so_far: int, scanned_pages: int, total_pages: int) -> int:
+    """Оценивает итоговое число карточек в локальном режиме с учётом уже проверенных страниц."""
+    remaining_pages = max(0, total_pages - scanned_pages)
+    if remaining_pages == 0:
+        return found_so_far
+    avg_per_page = (found_so_far + 2.0 * 2.0) / (scanned_pages + 2.0)
+    return int(round(found_so_far + remaining_pages * avg_per_page))
+
+
 def _compute_step_delay(
     deadline: float | None,
     remaining_steps: float,
     min_delay_sec: float,
     max_delay_sec: float,
     fast_mode: bool,
+    avg_request_sec: float = DEFAULT_REQUEST_OVERHEAD_SEC,
+    adaptive_floor_sec: float = ADAPTIVE_MIN_DELAY_SEC,
 ) -> float:
-    """Вычисляет адаптивную случайную паузу перед следующим запросом."""
+    """Вычисляет адаптивную случайную паузу перед следующим запросом с учётом времени загрузки страниц."""
     if fast_mode or deadline is None:
-        return random.uniform(2.0, 5.0)
+        return random.uniform(*FAST_MODE_DELAY_RANGE)
 
     remaining_budget = max(0.0, deadline - time.monotonic())
-    steps = max(1.0, remaining_steps)
-    target_avg = remaining_budget / steps
-    clamped = max(min_delay_sec, min(max_delay_sec, target_avg))
-    jittered = clamped * random.uniform(0.75, 1.25)
-    return max(min_delay_sec, min(max_delay_sec, jittered))
+    steps = max(1.0, float(remaining_steps))
+    effective_floor = min(min_delay_sec, max(ADAPTIVE_MIN_DELAY_SEC, adaptive_floor_sec))
+
+    # Вычитаем оценочное время самих запросов, чтобы не перерасходовать бюджет на ранних шагах
+    available_sleep_budget = remaining_budget - steps * max(1.0, avg_request_sec)
+    if available_sleep_budget <= 0.0:
+        target_avg = effective_floor
+    else:
+        target_avg = available_sleep_budget / steps
+        if target_avg < min_delay_sec:
+            target_avg = max(effective_floor, target_avg)
+        else:
+            target_avg = min(max_delay_sec, target_avg)
+
+    jittered = target_avg * random.uniform(0.8, 1.2)
+    return max(effective_floor, min(max_delay_sec, jittered))
 
 
 class IceJobManager:
@@ -553,19 +605,96 @@ class IceJobManager:
             'proxy_enabled': bool(cfg['proxy_url']),
             'target_duration_min': cfg['target_duration_min'],
             'items': [],
+            '_started_mono': None,
+            '_deadline_mono': None,
+            '_remaining_steps': None,
+            '_avg_request_sec': DEFAULT_REQUEST_OVERHEAD_SEC,
+            '_effective_min_delay': cfg['adaptive_floor_sec'],
+            '_max_delay_sec': cfg['max_delay_sec'],
+            '_fast_mode': False,
+            '_in_sleep': False,
+            '_sleep_end_mono': None,
         }
+
+    def _calculate_eta_locked(self, now: float) -> int | None:
+        """Рассчитывает реалистичное оставшееся время задачи в секундах (вызывать под self._lock)."""
+        if not self._state.get('is_running'):
+            return self._state.get('eta_seconds')
+
+        deadline = self._state.get('_deadline_mono')
+        raw_remaining = self._state.get('_remaining_steps')
+        avg_req = float(self._state.get('_avg_request_sec') or DEFAULT_REQUEST_OVERHEAD_SEC)
+        eff_min_delay = float(self._state.get('_effective_min_delay') or ADAPTIVE_MIN_DELAY_SEC)
+        max_delay = float(self._state.get('_max_delay_sec') or DEFAULT_MAX_DELAY_SEC)
+        fast_mode = bool(self._state.get('_fast_mode'))
+
+        # Пока неизвестно число шагов (запуск браузера / прогрев главной страницы)
+        if raw_remaining is None:
+            if deadline is not None:
+                return int(max(0.0, deadline - now))
+            return None
+
+        remaining_steps = float(raw_remaining)
+        if remaining_steps <= 0.0:
+            return 0
+
+        in_sleep = bool(self._state.get('_in_sleep'))
+        sleep_end = self._state.get('_sleep_end_mono')
+        current_sleep_rem = max(0.0, sleep_end - now) if (in_sleep and sleep_end is not None) else 0.0
+
+        future_sleeps = max(0.0, remaining_steps - 1.0)
+        est_req_total = remaining_steps * avg_req
+
+        if fast_mode or deadline is None:
+            avg_fast_delay = (FAST_MODE_DELAY_RANGE[0] + FAST_MODE_DELAY_RANGE[1]) / 2.0
+            eta = current_sleep_rem + est_req_total + future_sleeps * avg_fast_delay
+            return int(max(1.0, round(eta)))
+
+        budget_left = max(0.0, deadline - now)
+        if budget_left <= 0.0:
+            est_future_delay = eff_min_delay
+        else:
+            avail_for_future_sleeps = budget_left - current_sleep_rem - est_req_total
+            if future_sleeps > 0.0:
+                raw_future_delay = avail_for_future_sleeps / future_sleeps
+                est_future_delay = max(eff_min_delay, min(max_delay, raw_future_delay))
+            else:
+                est_future_delay = 0.0
+
+        eta = current_sleep_rem + est_req_total + future_sleeps * est_future_delay
+        return int(max(1.0, round(eta)))
+
+    def _set_remaining_steps(self, remaining_steps: float) -> None:
+        """Обновляет оценку числа оставшихся шагов (включая текущий) и пересчитывает ETA."""
+        with self._lock:
+            self._state['_remaining_steps'] = max(0.0, float(remaining_steps))
+            self._state['eta_seconds'] = self._calculate_eta_locked(time.monotonic())
+
+    def _get_pacing_snapshot(self) -> tuple[float, float]:
+        with self._lock:
+            return (
+                float(self._state.get('_avg_request_sec') or DEFAULT_REQUEST_OVERHEAD_SEC),
+                float(self._state.get('_effective_min_delay') or ADAPTIVE_MIN_DELAY_SEC),
+            )
+
+    def _record_request_duration(self, elapsed_sec: float) -> None:
+        """Обновляет скользящую среднюю длительность одного запроса."""
+        if elapsed_sec <= 0:
+            return
+        measured = max(1.0, min(20.0, float(elapsed_sec)))
+        with self._lock:
+            prev = float(self._state.get('_avg_request_sec') or DEFAULT_REQUEST_OVERHEAD_SEC)
+            self._state['_avg_request_sec'] = round(0.35 * measured + 0.65 * prev, 2)
 
     def get_status(self) -> dict:
         with self._lock:
-            snapshot = dict(self._state)
+            snapshot = {k: v for k, v in self._state.items() if not k.startswith('_')}
             snapshot['items'] = list(self._state['items'])
-            started_mono = snapshot.pop('_started_mono', None)
-            deadline_mono = snapshot.pop('_deadline_mono', None)
+            started_mono = self._state.get('_started_mono')
             if snapshot['is_running'] and started_mono is not None:
                 now = time.monotonic()
-                snapshot['elapsed_seconds'] = int(max(0, now - started_mono))
-                if deadline_mono is not None:
-                    snapshot['eta_seconds'] = int(max(0, deadline_mono - now))
+                snapshot['elapsed_seconds'] = int(max(0.0, now - started_mono))
+                snapshot['eta_seconds'] = self._calculate_eta_locked(now)
             return snapshot
 
     def _update(self, **fields) -> None:
@@ -600,11 +729,12 @@ class IceJobManager:
                 yesterday = yesterday or yesterday_val
 
             cfg = _get_ice_config()
-            active_duration = (
-                cfg['target_duration_min']
-                if target_duration_min is None
-                else max(0.0, float(target_duration_min))
-            )
+            if target_duration_min is None:
+                active_duration = cfg['target_duration_min']
+            else:
+                active_duration = float(target_duration_min)
+                if active_duration < 0 or active_duration > 720:
+                    raise ValueError('Время выполнения должно быть от 0 до 720 минут (0 — без длительных пауз).')
             active_mode = (search_mode or cfg['search_mode']).strip().lower()
             if active_mode not in VALID_SEARCH_MODES:
                 raise ValueError(f'Недопустимый режим поиска IceTrade: {search_mode!r}. Допустимо: local, server.')
@@ -614,7 +744,10 @@ class IceJobManager:
             now_iso = datetime.now().isoformat(timespec='seconds')
             now_mono = time.monotonic()
             target_sec = active_duration * 60.0
+            fast_mode = active_duration <= 0
+            deadline_mono = (now_mono + target_sec) if target_sec > 0 else None
             mode_label = 'Локальный поиск' if active_mode == 'local' else 'Поиск на сервере'
+            initial_req_sec = FAST_REQUEST_OVERHEAD_SEC if fast_mode else DEFAULT_REQUEST_OVERHEAD_SEC
 
             self._state = {
                 'status': 'running',
@@ -643,7 +776,14 @@ class IceJobManager:
                 'target_duration_min': active_duration,
                 'items': [],
                 '_started_mono': now_mono,
-                '_deadline_mono': (now_mono + target_sec) if target_sec > 0 else None,
+                '_deadline_mono': deadline_mono,
+                '_remaining_steps': None,
+                '_avg_request_sec': initial_req_sec,
+                '_effective_min_delay': cfg['adaptive_floor_sec'],
+                '_max_delay_sec': cfg['max_delay_sec'],
+                '_fast_mode': fast_mode,
+                '_in_sleep': False,
+                '_sleep_end_mono': None,
             }
 
             self._thread = threading.Thread(
@@ -655,11 +795,12 @@ class IceJobManager:
                     'search_mode': active_mode,
                     'target_duration_min': active_duration,
                     'min_delay_sec': cfg['min_delay_sec'],
+                    'adaptive_floor_sec': cfg['adaptive_floor_sec'],
                     'max_delay_sec': cfg['max_delay_sec'],
                     'max_local_pages': cfg['max_local_pages'],
                     'headless': cfg['headless'],
                     'proxy_cfg': proxy_cfg,
-                    'deadline': (now_mono + target_sec) if target_sec > 0 else None,
+                    'deadline': deadline_mono,
                 },
                 daemon=True,
                 name='icetrade-parser-worker',
@@ -683,24 +824,34 @@ class IceJobManager:
     def _sleep_with_countdown(self, delay_sec: float, deadline: float | None, label: str) -> bool:
         """Засыпает с посекундным обновлением UI и мгновенной реакцией на отмену. Возвращает False при отмене."""
         end_time = time.monotonic() + max(0.0, delay_sec)
-        while True:
-            if self._cancel_event.is_set():
-                self._update(next_request_in=0)
-                return False
+        with self._lock:
+            self._state['_in_sleep'] = True
+            self._state['_sleep_end_mono'] = end_time
+        try:
+            while True:
+                if self._cancel_event.is_set():
+                    self._update(next_request_in=0)
+                    return False
 
-            remaining = end_time - time.monotonic()
-            if remaining <= 0:
-                self._update(next_request_in=0)
-                return True
+                now = time.monotonic()
+                remaining = end_time - now
+                if remaining <= 0:
+                    self._update(next_request_in=0)
+                    return True
 
-            eta = int(max(0, deadline - time.monotonic())) if deadline is not None else None
-            self._update(
-                stage=f'{label} · пауза anti-WAF: {int(math.ceil(remaining))} с',
-                next_request_in=int(math.ceil(remaining)),
-                eta_seconds=eta,
-            )
-            sleep_chunk = min(0.5, remaining)
-            self._cancel_event.wait(sleep_chunk)
+                with self._lock:
+                    eta = self._calculate_eta_locked(now)
+                self._update(
+                    stage=f'{label} · пауза anti-WAF: {int(math.ceil(remaining))} с',
+                    next_request_in=int(math.ceil(remaining)),
+                    eta_seconds=eta,
+                )
+                sleep_chunk = min(0.5, remaining)
+                self._cancel_event.wait(sleep_chunk)
+        finally:
+            with self._lock:
+                self._state['_in_sleep'] = False
+                self._state['_sleep_end_mono'] = None
 
     def _save_item_incrementally(self, item: dict) -> bool:
         """Сохраняет новую закупку в SQLite сразу при обнаружении."""
@@ -768,6 +919,7 @@ class IceJobManager:
             with self._lock:
                 self._state['total_requests'] += 1
 
+            req_started = time.monotonic()
             try:
                 resp = page.goto(url, **goto_kwargs)
                 status = resp.status if resp else 200
@@ -793,6 +945,7 @@ class IceJobManager:
             html = page.content()
 
             if not _is_blocked_response(status, final_url, html):
+                self._record_request_duration(time.monotonic() - req_started)
                 return status, final_url, html, False, False
 
             if attempt < len(retry_delays):
@@ -833,6 +986,7 @@ class IceJobManager:
         progress_start: float,
         progress_end: float,
         extra_remaining_steps_fn=None,
+        adaptive_floor_sec: float = ADAPTIVE_MIN_DELAY_SEC,
     ) -> str | None:
         """Загружает карточки из detail_queue=[(link, keyword, referer_url), ...].
         Возвращает None при успехе либо строку статуса ('cancelled' / 'blocked' / warning).
@@ -849,12 +1003,16 @@ class IceJobManager:
 
             extra_steps = extra_remaining_steps_fn() if extra_remaining_steps_fn else 0.0
             remaining_steps = (total_cards - idx) + extra_steps
+            self._set_remaining_steps(remaining_steps)
+            avg_req_sec, eff_floor = self._get_pacing_snapshot()
             delay = _compute_step_delay(
                 deadline,
                 remaining_steps,
                 min_delay_sec,
                 max_delay_sec,
                 fast_mode,
+                avg_request_sec=avg_req_sec,
+                adaptive_floor_sec=adaptive_floor_sec or eff_floor,
             )
             if not self._sleep_with_countdown(
                 delay,
@@ -911,6 +1069,8 @@ class IceJobManager:
                     ),
                 )
 
+        trailing_steps = extra_remaining_steps_fn() if extra_remaining_steps_fn else 0.0
+        self._set_remaining_steps(trailing_steps)
         self._update(progress_percent=progress_end)
         return None
 
@@ -928,12 +1088,14 @@ class IceJobManager:
         max_delay_sec: float,
         max_local_pages: int,
         fast_mode: bool,
+        adaptive_floor_sec: float = ADAPTIVE_MIN_DELAY_SEC,
     ) -> bool:
         """Локальный режим: загружает общий список (onPage=100) и фильтрует по keywords.txt в Python."""
         per_page = 100
         first_url = _build_local_listing_url(yesterday, today, page_num=1, per_page=per_page)
         list_of_url_ice[:] = [first_url]
 
+        self._set_remaining_steps(1.0 + _estimate_local_cards(0, 0, 1))
         self._update(
             total_keywords=len(active_keywords),
             stage='Локальный поиск: загрузка списка закупок (стр. 1)...',
@@ -977,6 +1139,7 @@ class IceJobManager:
             self._update(
                 total_pages=total_pages,
                 completed_pages=1 if total_pages > 0 else 0,
+                progress_percent=1.0 + (1 / max(total_pages, 1)) * 29.0,
             )
 
             for link, title in page_tenders:
@@ -986,6 +1149,8 @@ class IceJobManager:
                 if matched_kw:
                     seen_urls.add(link)
                     matched_queue.append((link, matched_kw, first_url))
+
+        self._set_remaining_steps((total_pages - 1) + _estimate_local_cards(len(matched_queue), 1, total_pages))
 
         # Обрабатываем оставшиеся страницы списка (2..total_pages)
         for page_num in range(2, total_pages + 1):
@@ -997,13 +1162,18 @@ class IceJobManager:
             list_of_url_ice.append(page_url)
 
             remaining_pages = total_pages - page_num + 1
-            est_cards_remaining = max(len(matched_queue), remaining_pages * 2)
+            est_total_cards = _estimate_local_cards(len(matched_queue), page_num - 1, total_pages)
+            remaining_steps = remaining_pages + est_total_cards
+            self._set_remaining_steps(remaining_steps)
+            avg_req_sec, eff_floor = self._get_pacing_snapshot()
             delay = _compute_step_delay(
                 deadline,
-                remaining_pages + est_cards_remaining,
+                remaining_steps,
                 min_delay_sec,
                 max_delay_sec,
                 fast_mode,
+                avg_request_sec=avg_req_sec,
+                adaptive_floor_sec=adaptive_floor_sec or eff_floor,
             )
             if not self._sleep_with_countdown(
                 delay,
@@ -1039,20 +1209,22 @@ class IceJobManager:
             prev_url = page_url
             self._update(completed_pages=page_num)
 
-            if status != 200:
+            if status == 200:
+                soup = BeautifulSoup(html, 'html.parser')
+                for link, title in _extract_listing_tenders(soup):
+                    if link in skip_urls or link in seen_urls:
+                        continue
+                    matched_kw = _match_keywords_locally(title, active_keywords)
+                    if matched_kw:
+                        seen_urls.add(link)
+                        matched_queue.append((link, matched_kw, page_url))
+            else:
                 print(f'[IceTrade] Страница списка {page_num} вернула HTTP {status}, пропускаем.')
-                continue
 
-            soup = BeautifulSoup(html, 'html.parser')
-            for link, title in _extract_listing_tenders(soup):
-                if link in skip_urls or link in seen_urls:
-                    continue
-                matched_kw = _match_keywords_locally(title, active_keywords)
-                if matched_kw:
-                    seen_urls.add(link)
-                    matched_queue.append((link, matched_kw, page_url))
+            est_total_cards = _estimate_local_cards(len(matched_queue), page_num, total_pages)
+            self._set_remaining_steps((total_pages - page_num) + est_total_cards)
 
-            scan_pct = 1.0 + (page_num / max(total_pages, 1)) * 54.0
+            scan_pct = 1.0 + (page_num / max(total_pages, 1)) * 29.0
             self._update(
                 progress_percent=scan_pct,
                 stage=(
@@ -1061,9 +1233,10 @@ class IceJobManager:
                 ),
             )
 
+        self._set_remaining_steps(float(len(matched_queue)))
         self._update(
             completed_pages=total_pages,
-            progress_percent=55.0,
+            progress_percent=30.0,
             stage=f'Список проверен ({total_pages} стр., совпадений: {len(matched_queue)}). Загрузка карточек...',
         )
 
@@ -1076,8 +1249,9 @@ class IceJobManager:
             max_delay_sec=max_delay_sec,
             fast_mode=fast_mode,
             results=results,
-            progress_start=55.0,
+            progress_start=30.0,
             progress_end=99.0,
+            adaptive_floor_sec=adaptive_floor_sec,
         )
         if outcome is not None:
             return False
@@ -1103,6 +1277,7 @@ class IceJobManager:
         min_delay_sec: float,
         max_delay_sec: float,
         fast_mode: bool,
+        adaptive_floor_sec: float = ADAPTIVE_MIN_DELAY_SEC,
     ) -> bool:
         """Серверный режим: ищет каждое ключевое слово через встроенный поиск icetrade.by."""
         search_plan = [
@@ -1114,12 +1289,17 @@ class IceJobManager:
 
         prev_url = 'https://icetrade.by/'
         total_kw = len(search_plan)
+        avg_cards_per_kw = 1.5
+        kw_cards_seen = 0
+        self._set_remaining_steps(total_kw * (1.0 + avg_cards_per_kw))
 
         for kw_idx, (kw, search_url) in enumerate(search_plan):
             if self._cancel_event.is_set():
                 self._finalize('cancelled', results, 'Задача остановлена пользователем.')
                 return False
 
+            rem_kw = total_kw - kw_idx
+            self._set_remaining_steps(rem_kw * (1.0 + avg_cards_per_kw))
             self._update(
                 current_keyword=kw,
                 completed_keywords=kw_idx,
@@ -1155,13 +1335,20 @@ class IceJobManager:
                     completed_keywords=kw_idx + 1,
                     progress_percent=1.0 + ((kw_idx + 1) / max(total_kw, 1)) * 98.0,
                 )
-                if kw_idx + 1 < total_kw:
+                avg_cards_per_kw = (kw_cards_seen + 1.5 * 3.0) / (kw_idx + 1 + 3.0)
+                next_rem_kw = total_kw - kw_idx - 1
+                if next_rem_kw > 0:
+                    remaining_steps = next_rem_kw * (1.0 + avg_cards_per_kw)
+                    self._set_remaining_steps(remaining_steps)
+                    avg_req_sec, eff_floor = self._get_pacing_snapshot()
                     delay = _compute_step_delay(
                         deadline,
-                        (total_kw - kw_idx - 1) * 1.5,
+                        remaining_steps,
                         min_delay_sec,
                         max_delay_sec,
                         fast_mode,
+                        avg_request_sec=avg_req_sec,
+                        adaptive_floor_sec=adaptive_floor_sec or eff_floor,
                     )
                     if not self._sleep_with_countdown(delay, deadline, f'Переход к следующему слову после «{kw}»'):
                         self._finalize('cancelled', results, 'Задача остановлена пользователем.')
@@ -1180,6 +1367,10 @@ class IceJobManager:
                 seen_urls.add(link)
                 detail_queue.append((link, kw, search_url))
 
+            kw_cards_seen += len(detail_queue)
+            next_rem_kw = total_kw - kw_idx - 1
+            extra_steps = next_rem_kw * (1.0 + avg_cards_per_kw)
+
             kw_start = 1.0 + (kw_idx / max(total_kw, 1)) * 98.0
             kw_end = 1.0 + ((kw_idx + 0.85) / max(total_kw, 1)) * 98.0
             outcome = self._process_detail_links(
@@ -1193,24 +1384,30 @@ class IceJobManager:
                 results=results,
                 progress_start=kw_start,
                 progress_end=kw_end,
-                extra_remaining_steps_fn=lambda idx=kw_idx: (total_kw - idx - 1) * 1.5,
+                extra_remaining_steps_fn=lambda es=extra_steps: es,
+                adaptive_floor_sec=adaptive_floor_sec,
             )
             if outcome is not None:
                 return False
 
+            avg_cards_per_kw = (kw_cards_seen + 1.5 * 3.0) / (kw_idx + 1 + 3.0)
             self._update(
                 completed_keywords=kw_idx + 1,
                 progress_percent=1.0 + ((kw_idx + 1) / max(total_kw, 1)) * 98.0,
             )
 
-            if kw_idx + 1 < total_kw:
-                remaining_steps = (total_kw - kw_idx - 1) * 1.5
+            if next_rem_kw > 0:
+                remaining_steps = next_rem_kw * (1.0 + avg_cards_per_kw)
+                self._set_remaining_steps(remaining_steps)
+                avg_req_sec, eff_floor = self._get_pacing_snapshot()
                 delay = _compute_step_delay(
                     deadline,
                     remaining_steps,
                     min_delay_sec,
                     max_delay_sec,
                     fast_mode,
+                    avg_request_sec=avg_req_sec,
+                    adaptive_floor_sec=adaptive_floor_sec or eff_floor,
                 )
                 next_kw = search_plan[kw_idx + 1][0]
                 if not self._sleep_with_countdown(
@@ -1237,6 +1434,7 @@ class IceJobManager:
         search_mode: str,
         target_duration_min: float,
         min_delay_sec: float,
+        adaptive_floor_sec: float,
         max_delay_sec: float,
         max_local_pages: int,
         headless: bool,
@@ -1324,6 +1522,7 @@ class IceJobManager:
                             max_delay_sec=max_delay_sec,
                             max_local_pages=max_local_pages,
                             fast_mode=fast_mode,
+                            adaptive_floor_sec=adaptive_floor_sec,
                         )
                     else:
                         self._run_server_mode(
@@ -1338,6 +1537,7 @@ class IceJobManager:
                             min_delay_sec=min_delay_sec,
                             max_delay_sec=max_delay_sec,
                             fast_mode=fast_mode,
+                            adaptive_floor_sec=adaptive_floor_sec,
                         )
         except Exception as exc:
             print(f'[IceTrade] Критическая ошибка фоновой задачи: {exc}')
@@ -1371,6 +1571,9 @@ class IceJobManager:
             completed_keywords=self._state['total_keywords'] if status == 'completed' else self._state['completed_keywords'],
             progress_percent=100.0 if status == 'completed' else self._state['progress_percent'],
             eta_seconds=0 if status == 'completed' else None,
+            _in_sleep=False,
+            _sleep_end_mono=None,
+            _remaining_steps=None,
         )
         print(f'[IceTrade] Завершено со статусом "{status}": {stage}')
 

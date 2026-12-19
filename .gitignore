@@ -20,6 +20,9 @@ __pycache__/
 db.sqlite3
 *.sqlite3
 
+# Server logs
+/logs/
+
 # Local parser test keyword files
 /main/parsers/keywords_test.txt
 

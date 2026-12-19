@@ -17,7 +17,10 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path, include
 
+from father_help.logging_setup import download_logs
+
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('logs/download/', download_logs, name='download_logs'),
     path('', include('main.urls'))
 ]

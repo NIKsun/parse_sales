@@ -64,6 +64,18 @@ ul {
   width: 100%;
 }
 
+.dataTables_wrapper .dt-buttons .button-table.disabled,
+.dataTables_wrapper .dt-buttons .button-table.disabled:hover {
+  color: #b0b0b0;
+  border-color: #cfcfcf;
+  background-color: #f7f7f7;
+  cursor: not-allowed;
+}
+
+.dataTables_wrapper .dt-buttons .button-table.disabled:after {
+  display: none;
+}
+
 #table {
     background-color: #f2f2f2;
     width: 100%;
@@ -101,6 +113,16 @@ ul {
 #table-zaku thead th {
   width: 120px;
   height: 60px;
+}
+
+/* Ссылка на закупку в ячейке таблицы */
+.dataTables_wrapper td a.table-link {
+  color: #1d4ed8;
+  text-decoration: underline;
+}
+
+.dataTables_wrapper td a.table-link:hover {
+  color: #ff003b;
 }
 
 /* IceTrade background job progress panel */
@@ -236,6 +258,50 @@ ul {
 .ice-mode-btn:disabled {
   cursor: not-allowed;
   opacity: 0.65;
+}
+
+.ice-duration-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #475569;
+}
+
+.ice-duration-label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ice-duration-input {
+  width: 68px;
+  padding: 5px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  box-sizing: border-box;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.ice-duration-input:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+}
+
+.ice-duration-input:disabled {
+  background: #f1f5f9;
+  color: #64748b;
+  cursor: not-allowed;
+}
+
+.ice-duration-unit {
+  font-size: 13px;
+  color: #475569;
 }
 
 .ice-help-wrap {
@@ -432,4 +498,36 @@ ul {
   border: 1px solid #f59e0b;
   color: #92400e;
   font-size: 13px;
+}
+
+/* Server log download bar */
+.logs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 8px 0 12px;
+  padding: 8px 16px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  color: #475569;
+  box-sizing: border-box;
+}
+
+.ice-btn-logs {
+  display: inline-flex;
+  align-items: center;
+  background: #ffffff;
+  color: #1d4ed8;
+  border-color: #2563eb;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.ice-btn-logs:hover {
+  background: #eff6ff;
 }

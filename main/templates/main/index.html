@@ -18,17 +18,51 @@ Main
 <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/select/1.3.3/css/select.dataTables.min.css">
 <script src="https://cdn.datatables.net/select/1.3.3/js/dataTables.select.min.js"></script>
 
-<script type="text/javascript" src="{% static 'js/parse_butb.js' %}"></script>
-<script type="text/javascript" src="{% static 'js/parse_zaku.js' %}"> </script>
+<script type="text/javascript" src="{% static 'js/table_actions.js' %}?v=20261219_13"></script>
+<script type="text/javascript" src="{% static 'js/job_panel.js' %}?v=20261219_7"></script>
+<script type="text/javascript" src="{% static 'js/parse_butb.js' %}?v=20261219_10"></script>
+<script type="text/javascript" src="{% static 'js/parse_zaku.js' %}?v=20261219_11"></script>
 <script type="text/javascript" src="{% static 'js/ai/ai_zaku.js' %}"></script>
-<script type="text/javascript" src="{% static 'js/parse_ice.js' %}?v=20261219_4"></script>
+<script type="text/javascript" src="{% static 'js/parse_ice.js' %}?v=20261219_11"></script>
 {% endblock %}
 
 {% block css %}
-<link rel="stylesheet" href="{% static 'css/main/index.css' %}?v=20261219_4">
+<link rel="stylesheet" href="{% static 'css/main/index.css' %}?v=20261219_10">
 {% endblock %}
 
 {% block content %}
+
+<div class="logs-bar">
+    <a class="ice-btn ice-btn-logs" href="{% url 'download_logs' %}" download
+       title="Лог текущего запуска сервера. Новый файл создаётся при каждом запуске сервера.">Скачать логи</a>
+    <span class="logs-bar-hint">лог текущего запуска сервера</span>
+</div>
+
+<div id="butb-panel" class="ice-panel">
+    <div class="ice-panel-header">
+        <div class="ice-panel-left">
+            <div class="ice-panel-title-group">
+                <span class="ice-panel-title">BUTB</span>
+                <span id="butb-status-badge" class="ice-badge ice-badge-idle js-job-status-badge">Ожидание</span>
+            </div>
+        </div>
+        <div class="ice-panel-controls">
+            <button type="button" id="butb-btn-start" class="ice-btn ice-btn-start js-job-btn-start">Старт</button>
+            <button type="button" id="butb-btn-cancel" class="ice-btn ice-btn-cancel js-job-btn-cancel" disabled>Стоп</button>
+        </div>
+    </div>
+    <div id="butb-progress-wrap" class="ice-progress-wrap js-job-progress-wrap" style="display: none;">
+        <div class="ice-progress-track">
+            <div id="butb-progress-bar" class="ice-progress-bar js-job-progress-bar" style="width: 0%;"></div>
+            <span id="butb-progress-pct" class="ice-progress-pct js-job-progress-pct">0%</span>
+        </div>
+        <div class="ice-progress-meta">
+            <span id="butb-stage-text" class="js-job-stage-text"></span>
+            <span id="butb-eta-text" class="js-job-eta-text"></span>
+        </div>
+    </div>
+    <div id="butb-warning-box" class="ice-warning-box js-job-warning-box" style="display: none;"></div>
+</div>
 
 <table id="table">
     {% for item in parser %}
@@ -45,8 +79,32 @@ Main
 
 <br>
 <br>
-<br>
-<br>
+
+<div id="zaku-panel" class="ice-panel">
+    <div class="ice-panel-header">
+        <div class="ice-panel-left">
+            <div class="ice-panel-title-group">
+                <span class="ice-panel-title">Goszakupki</span>
+                <span id="zaku-status-badge" class="ice-badge ice-badge-idle js-job-status-badge">Ожидание</span>
+            </div>
+        </div>
+        <div class="ice-panel-controls">
+            <button type="button" id="zaku-btn-start" class="ice-btn ice-btn-start js-job-btn-start">Старт</button>
+            <button type="button" id="zaku-btn-cancel" class="ice-btn ice-btn-cancel js-job-btn-cancel" disabled>Стоп</button>
+        </div>
+    </div>
+    <div id="zaku-progress-wrap" class="ice-progress-wrap js-job-progress-wrap" style="display: none;">
+        <div class="ice-progress-track">
+            <div id="zaku-progress-bar" class="ice-progress-bar js-job-progress-bar" style="width: 0%;"></div>
+            <span id="zaku-progress-pct" class="ice-progress-pct js-job-progress-pct">0%</span>
+        </div>
+        <div class="ice-progress-meta">
+            <span id="zaku-stage-text" class="js-job-stage-text"></span>
+            <span id="zaku-eta-text" class="js-job-eta-text"></span>
+        </div>
+    </div>
+    <div id="zaku-warning-box" class="ice-warning-box js-job-warning-box" style="display: none;"></div>
+</div>
 
 <table id="table-zaku">
     {% for item in parser_zaku %}
@@ -54,15 +112,13 @@ Main
         <td data-name_company="{{ item.name_company }}">{{ item.name_company }}</td>
         <td data-payer_number="{{ item.payer_number }}">{{ item.payer_number }}</td>
         <td data-main_name_purchase="{{ item.main_name_purchase }}">{{ item.main_name_purchase }}</td>
-        <td data-id_purchase="{{ item.url }}">{{ item.url }}</td>
+        <td data-id_purchase="{{ item.url }}"><a class="table-link" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.url }}</a></td>
         <td data-price="{{ item.price }}">{{ item.price }}</td>
         <td data-location="{{ item.location }}">{{ item.location }}</td>
     </tr>
     {% endfor %}
 </table>
 
-<br>
-<br>
 <br>
 <br>
 
@@ -72,7 +128,7 @@ Main
             <div class="ice-panel-title-group">
                 <span class="ice-panel-title">IceTrade</span>
                 <span id="ice-proxy-badge" class="ice-badge ice-badge-proxy" style="display: none;">Прокси</span>
-                <span id="ice-status-badge" class="ice-badge ice-badge-idle">Ожидание</span>
+                <span id="ice-status-badge" class="ice-badge ice-badge-idle js-job-status-badge">Ожидание</span>
             </div>
             <div class="ice-mode-group">
                 <div id="ice-mode-toggle" class="ice-mode-toggle" role="group" aria-label="Режим поиска IceTrade">
@@ -87,23 +143,28 @@ Main
                     </span>
                 </span>
             </div>
+            <div class="ice-duration-group" title="Целевое время выполнения IceTrade в минутах (0 — без длительных пауз)">
+                <label for="ice-target-duration" class="ice-duration-label">Время:</label>
+                <input type="number" id="ice-target-duration" class="ice-duration-input" min="0" max="720" step="1" value="60">
+                <span class="ice-duration-unit">мин</span>
+            </div>
         </div>
         <div class="ice-panel-controls">
-            <button type="button" id="ice-btn-start" class="ice-btn ice-btn-start">Старт</button>
-            <button type="button" id="ice-btn-cancel" class="ice-btn ice-btn-cancel" disabled>Стоп</button>
+            <button type="button" id="ice-btn-start" class="ice-btn ice-btn-start js-job-btn-start">Старт</button>
+            <button type="button" id="ice-btn-cancel" class="ice-btn ice-btn-cancel js-job-btn-cancel" disabled>Стоп</button>
         </div>
     </div>
-    <div id="ice-progress-wrap" class="ice-progress-wrap" style="display: none;">
+    <div id="ice-progress-wrap" class="ice-progress-wrap js-job-progress-wrap" style="display: none;">
         <div class="ice-progress-track">
-            <div id="ice-progress-bar" class="ice-progress-bar" style="width: 0%;"></div>
-            <span id="ice-progress-pct" class="ice-progress-pct">0%</span>
+            <div id="ice-progress-bar" class="ice-progress-bar js-job-progress-bar" style="width: 0%;"></div>
+            <span id="ice-progress-pct" class="ice-progress-pct js-job-progress-pct">0%</span>
         </div>
         <div class="ice-progress-meta">
-            <span id="ice-stage-text"></span>
-            <span id="ice-eta-text"></span>
+            <span id="ice-stage-text" class="js-job-stage-text"></span>
+            <span id="ice-eta-text" class="js-job-eta-text"></span>
         </div>
     </div>
-    <div id="ice-warning-box" class="ice-warning-box" style="display: none;"></div>
+    <div id="ice-warning-box" class="ice-warning-box js-job-warning-box" style="display: none;"></div>
 </div>
 
 <table id="table-ice">
@@ -112,7 +173,7 @@ Main
         <td data-name_company="{{ item.name_company }}">{{ item.name_company }}</td>
         <td data-payer_number="{{ item.payer_number }}">{{ item.payer_number }}</td>
         <td data-main_name_purchase="{{ item.main_name_purchase }}">{{ item.main_name_purchase }}</td>
-        <td data-id_purchase="{{ item.url }}">{{ item.url }}</td>
+        <td data-id_purchase="{{ item.url }}"><a class="table-link" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.url }}</a></td>
         <td data-price="{{ item.price }}">{{ item.price }}</td>
         <td data-location="{{ item.location }}">{{ item.location }}</td>
     </tr>

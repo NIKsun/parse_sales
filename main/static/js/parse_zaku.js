@@ -1,6 +1,5 @@
 $(document).ready(function() {
 
-
   let table = $('#table-zaku').DataTable({
     "pageLength": 100,
     "order": [[0, 'asc']],
@@ -22,18 +21,19 @@ $(document).ready(function() {
     buttons: [
         {
             text: 'Завершить',
+            name: 'complete',
             className: 'button-table',
+            enabled: false,
             action: function (e, dt, node, config){
-
                 let selectedIds = [];
                 let selectedRows = dt.rows({selected: true}).nodes();
                 selectedRows.each(function(row) {
                     let tdElement = row.querySelector('td[data-id_purchase]');
-                    let rowId = tdElement.getAttribute('data-id_purchase');
-                    selectedIds.push(rowId);
+                    if (tdElement) {
+                        selectedIds.push(tdElement.getAttribute('data-id_purchase'));
+                    }
                 });
                 completeFunction(selectedIds);
-
             }
         },
         {
@@ -44,26 +44,35 @@ $(document).ready(function() {
             }
         },
         {
-            text: 'Завершить всё',
+            text: 'Скопировать',
+            name: 'copy',
             className: 'button-table',
+            enabled: false,
             action: function (e, dt, node, config){
-
-                completeFunctionAll();
-
+                window.ParserTableActions.copyRows(node, config, dt.rows({selected: true, order: 'applied'}));
             }
         },
         {
-            text: 'Старт',
+            text: 'Скопировать всё',
+            name: 'copyAll',
             className: 'button-table',
             action: function (e, dt, node, config){
-                start();
+                window.ParserTableActions.copyRows(node, config, dt.rows({order: 'applied'}));
+            }
+        },
+        {
+            text: 'Завершить всё',
+            className: 'button-table',
+            action: function (e, dt, node, config){
+                completeFunctionAll();
             }
         },
     ]
-});
+  });
 
-function step(item){
-    console.log(item);
+  const updateSelectionButtons = window.ParserTableActions.trackSelection(table, ['complete', 'copy']);
+
+  function step(item){
     let row = document.createElement('tr');
 
     let nameCompanyCell = document.createElement('td');
@@ -83,7 +92,7 @@ function step(item){
 
     let idPurchaseCell = document.createElement('td');
     idPurchaseCell.setAttribute('data-id_purchase', item.url);
-    idPurchaseCell.textContent = item.url;
+    idPurchaseCell.appendChild(window.ParserTableActions.createLink(item.url));
     row.appendChild(idPurchaseCell);
 
     let priceCell = document.createElement('td');
@@ -97,10 +106,22 @@ function step(item){
     row.appendChild(locationCell);
 
     return row;
+  }
 
-}
+  let jobPanel = null;
+  if (window.ParserJobPanel) {
+    jobPanel = window.ParserJobPanel.createJobPanel({
+      panelSelector: '#zaku-panel',
+      tableSelector: '#table-zaku',
+      startUrl: '/data_zaku/',
+      statusUrl: '/status_zaku/',
+      cancelUrl: '/cancel_zaku/',
+      getItemKey: function(item) { return item.url; },
+      buildRow: step,
+    });
+  }
 
-function completeFunction(id_list){
+  function completeFunction(id_list){
    $.ajax({
         url: "/complete_zaku/",
         type: "POST",
@@ -109,64 +130,48 @@ function completeFunction(id_list){
         },
         dataType: "json",
         success: function(response) {
-            let tableZaku = $('#table-zaku').DataTable();
-            tableZaku.clear();
+            table.clear();
+            let remainingUrls = [];
             response.parser_zaku.forEach(function(item) {
-
-                row = step(item);
-
-                tableZaku.row.add(row);
+                let row = step(item);
+                remainingUrls.push(item.url);
+                table.row.add(row);
             });
-            tableZaku.draw();
+            table.draw();
+            updateSelectionButtons();
+            if (jobPanel) {
+                jobPanel.resetSeenKeys(remainingUrls);
+            }
         }
     });
-}
+  }
 
-function deleteAllFunction() {
+  function deleteAllFunction() {
     $.ajax({
         url: "/delete_all_zaku/",
         type: "GET",
         dataType: "json",
         success: function(response) {
-            let tableZaku = $('#table-zaku').DataTable();
-            tableZaku.clear();
-            tableZaku.draw();
+            table.clear().draw();
+            if (jobPanel) {
+                jobPanel.resetSeenKeys([]);
+            }
         }
     });
-}
+  }
 
-
-function start(){
-    $.ajax({
-        url: "/data_zaku/",
-        type: "POST",
-        dataType: "json",
-        success: function(response) {
-            console.log(response);
-            let tableZaku = $('#table-zaku').DataTable();
-            tableZaku.clear();
-            response.parser_zaku.forEach(function(item) {
-
-                row = step(item);
-
-                tableZaku.row.add(row);
-            });
-            tableZaku.draw();
-        }
-    });
-}
-
-function completeFunctionAll(){
+  function completeFunctionAll(){
     $.ajax({
         url: "/complete_all_zaku/",
         type: "GET",
         dataType: "json",
         success: function(response) {
-            let tableZaku = $('#table-zaku').DataTable();
-            tableZaku.clear();
-            tableZaku.draw();
+            table.clear().draw();
+            if (jobPanel) {
+                jobPanel.resetSeenKeys([]);
+            }
         }
     });
-}
+  }
 
 });

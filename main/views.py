@@ -13,57 +13,33 @@ import uuid
 
 @csrf_exempt
 def form_data_butb(request):
-    """Функция для парсинга данных с сайта BUTB и вывода их в таблицу."""
-    parser_for_json = []
-
-    result = butb.run_programm()
-
-    for element in result:
-        new_keyword = list(element.keys())[0]
-        if not len(element[new_keyword]) == 0:
-            print(element[new_keyword])
-            for digit in range(len(element[new_keyword])):
-                new_id_purchase = element[new_keyword][digit][0]
-                new_name_company = element[new_keyword][digit][1]
-                new_date = element[new_keyword][digit][2]
-                new_name_purchase = element[new_keyword][digit][3]
-                new_price = element[new_keyword][digit][4]
-                new_payer_number = element[new_keyword][digit][5]
+    """Запускает фоновый парсинг данных с сайта BUTB."""
+    started, job = butb.start_background_job()
+    return JsonResponse(
+        {
+            'started': started,
+            'job': job,
+        },
+        safe=False,
+    )
 
 
-                if ParserDelete.objects.filter(id_purchase=new_id_purchase).exists():
-                    continue
+def status_butb(request):
+    """Возвращает текущий статус и прогресс фонового парсинга BUTB."""
+    return JsonResponse(butb.get_job_status(), safe=False)
 
-                if not Parser.objects.filter(id_purchase=new_id_purchase).exists():
-                    Parser.objects.create(
-                                          keyword=new_keyword,
-                                          id_purchase=new_id_purchase,
-                                          name_company=new_name_company,
-                                          name_purchase=new_name_purchase,
-                                          date=new_date,
-                                          price=new_price,
-                                          payer_number=new_payer_number,
-                                          location='no',
-                                          forecast='Нету',
-                                          )
 
-                    parser_for_json.append({
-                                 'keyword': new_keyword,
-                                 'id_purchase': new_id_purchase,
-                                 'name_company': new_name_company,
-                                 'name_purchase': new_name_purchase,
-                                 'date': new_date,
-                                 'price': new_price,
-                                 'payer_number': new_payer_number,
-                                 'location': 'no',
-                                 'forecast': 'Нету',
-                                })
-
-    context = {
-        'parser': parser_for_json,
-    }
-
-    return JsonResponse(context, safe=False)
+@csrf_exempt
+def cancel_butb(request):
+    """Останавливает текущую фоновую задачу BUTB."""
+    cancelled, job = butb.cancel_background_job()
+    return JsonResponse(
+        {
+            'cancelled': cancelled,
+            'job': job,
+        },
+        safe=False,
+    )
 
 @csrf_exempt
 def delete_butb(request):
@@ -112,9 +88,6 @@ def index(request):
     parser = Parser.objects.all()
     parser_zaku = ParserZaku.objects.all()
     parser_ice = ParserIce.objects.all()
-    result_parser = []
-    for item in parser:
-        print()
     context = {
         'parser': parser,
         'parser_zaku': parser_zaku,
@@ -157,47 +130,33 @@ def complete_butb(request):
 
 @csrf_exempt
 def form_data_zaku(request):
-    """Функция для парсинга данных с сайта zakupki."""
-    result = zaku.run_programm()
-    parser_zaku_for_json = []
+    """Запускает фоновый парсинг данных с сайта goszakupki.by."""
+    started, job = zaku.start_background_job()
+    return JsonResponse(
+        {
+            'started': started,
+            'job': job,
+        },
+        safe=False,
+    )
 
-    for item in result:
 
-        if ParserZakuDelete.objects.filter(url=item['url_purchase']).exists():
-            continue
+def status_zaku(request):
+    """Возвращает текущий статус и прогресс фонового парсинга Goszakupki."""
+    return JsonResponse(zaku.get_job_status(), safe=False)
 
-        if ParserZaku.objects.filter(url=item['url_purchase']).exists():
-            continue
 
-        ParserZaku.objects.create(
-            keyword=item['keyword'],
-            url=item['url_purchase'],
-            name_company=item['name_company'],
-            payer_number=item['payer_number'],
-            main_name_purchase=item['main_name_purchase'],
-            name_purchase=item['name_purchase'],
-            price=item['price'],
-            location=item['location'],
-            forecast='Нету',
-        )
-
-        parser_zaku_for_json.append({
-            'keyword': item['keyword'],
-            'url': item['url_purchase'],
-            'name_company': item['name_company'],
-            'payer_number': item['payer_number'],
-            'main_name_purchase': item['main_name_purchase'],
-            'name_purchase': item['name_purchase'],
-            'price': item['price'],
-            'location': item['location'],
-            'forecast': 'Нету',
-        })
-
-    context = {
-        'parser_zaku': parser_zaku_for_json,
-    }
-
-    return JsonResponse(context, safe=False)
+@csrf_exempt
+def cancel_zaku(request):
+    """Останавливает текущую фоновую задачу Goszakupki."""
+    cancelled, job = zaku.cancel_background_job()
+    return JsonResponse(
+        {
+            'cancelled': cancelled,
+            'job': job,
+        },
+        safe=False,
+    )
 
 def delete_all_zaku(request):
     """Функция для удаления всех записей из таблицы zakupki."""
@@ -303,8 +262,36 @@ def ai_start_zaku(request):
 def form_data_ice(request):
     """Запускает фоновый парсинг данных с сайта icetrade.by."""
     search_mode = request.POST.get('search_mode') or None
+    target_duration_min = None
+    raw_duration = (request.POST.get('target_duration_min') or '').strip()
+    if raw_duration != '':
+        try:
+            target_duration_min = float(raw_duration.replace(',', '.'))
+        except ValueError:
+            return JsonResponse(
+                {
+                    'started': False,
+                    'error': 'Некорректное значение времени выполнения (введите число минут от 0 до 720).',
+                    'job': ice.get_job_status(),
+                },
+                status=400,
+                safe=False,
+            )
+        if target_duration_min < 0 or target_duration_min > 720:
+            return JsonResponse(
+                {
+                    'started': False,
+                    'error': 'Время выполнения должно быть от 0 до 720 минут (0 — без длительных пауз).',
+                    'job': ice.get_job_status(),
+                },
+                status=400,
+                safe=False,
+            )
     try:
-        started, job = ice.start_background_job(search_mode=search_mode)
+        started, job = ice.start_background_job(
+            search_mode=search_mode,
+            target_duration_min=target_duration_min,
+        )
     except ValueError as e:
         return JsonResponse(
             {
