@@ -61,7 +61,11 @@
 
     function collectTableKeys() {
       const keys = new Set();
-      $(tableSelector + ' td[data-id_purchase]').each(function() {
+      const $table = $(tableSelector);
+      const rows = $.fn.DataTable.isDataTable($table)
+        ? $table.DataTable().rows().nodes()
+        : $table.find('tbody tr');
+      $(rows).find('td[data-id_purchase]').each(function() {
         const key = $(this).attr('data-id_purchase');
         if (key) {
           keys.add(key);
@@ -73,6 +77,16 @@
 
     function resetSeenKeys(keysIterable) {
       seenKeys = new Set(keysIterable || []);
+    }
+
+    // Запоминает ключи, которые уже убраны из таблицы, чтобы запоздавший ответ
+    // /status_* с тем же списком items не вернул их обратно.
+    function ignoreKeys(keysIterable) {
+      (keysIterable || []).forEach(function(key) {
+        if (key) {
+          seenKeys.add(key);
+        }
+      });
     }
 
     function showWarning(message, isError) {
@@ -247,6 +261,7 @@
       render: renderJobState,
       collectTableKeys: collectTableKeys,
       resetSeenKeys: resetSeenKeys,
+      ignoreKeys: ignoreKeys,
     };
   }
 

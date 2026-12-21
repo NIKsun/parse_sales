@@ -9,6 +9,22 @@ from .models import Parser, ParserDelete, ParserZaku, ParserZakuDelete, ParserIc
 import uuid
 
 
+def _filter_job_items_to_active(job_status: dict, key_field: str, active_values) -> dict:
+    """Оставляет в статусе фоновой задачи только записи, которые ещё есть в активной таблице.
+
+    После «Завершить»/«Завершить всё» (или удаления) позиции уже удалены из основной
+    таблицы, но продолжают лежать в памяти фоновой задачи. Без этой фильтрации
+    они снова приходят из /status_* и добавляются в таблицу при поллинге.
+    """
+    active = set(active_values)
+    items = job_status.get('items') or []
+    job_status['items'] = [
+        item for item in items
+        if isinstance(item, dict) and item.get(key_field) in active
+    ]
+    return job_status
+
+
 # Create your views here.
 
 @csrf_exempt
@@ -26,7 +42,12 @@ def form_data_butb(request):
 
 def status_butb(request):
     """Возвращает текущий статус и прогресс фонового парсинга BUTB."""
-    return JsonResponse(butb.get_job_status(), safe=False)
+    job_status = butb.get_job_status()
+    active_ids = Parser.objects.values_list('id_purchase', flat=True)
+    return JsonResponse(
+        _filter_job_items_to_active(job_status, 'id_purchase', active_ids),
+        safe=False,
+    )
 
 
 @csrf_exempt
@@ -47,14 +68,12 @@ def delete_butb(request):
     if request.method == 'POST':
         list_id = request.POST.getlist('id_list[]')
         for id_item in list_id:
-            queryset = Parser.objects.filter(id_purchase=id_item)
-            item = queryset.first()
-            item.delete()
+            Parser.objects.filter(id_purchase=id_item).delete()
         table = Parser.objects.all()
         table_for_json = []
         for item in table:
 
-            if ParserDelete.objects.filter(id_purchase=item.name_purchase).exists():
+            if ParserDelete.objects.filter(id_purchase=item.id_purchase).exists():
                 continue
 
             table_for_json.append({
@@ -102,12 +121,10 @@ def complete_butb(request):
         list_id = request.POST.getlist('id_list[]')
         list_id = list(filter(None, list_id))
         for id_item in list_id:
-            queryset = Parser.objects.filter(id_purchase=id_item)
-            add_delete = ParserDelete.objects.create(
-                id_purchase=id_item,
-            )
-            item = queryset.first()
-            item.delete()
+            if not Parser.objects.filter(id_purchase=id_item).exists():
+                continue
+            ParserDelete.objects.get_or_create(id_purchase=id_item)
+            Parser.objects.filter(id_purchase=id_item).delete()
         table = Parser.objects.all()
         table_for_json = []
         for item in table:
@@ -143,7 +160,12 @@ def form_data_zaku(request):
 
 def status_zaku(request):
     """Возвращает текущий статус и прогресс фонового парсинга Goszakupki."""
-    return JsonResponse(zaku.get_job_status(), safe=False)
+    job_status = zaku.get_job_status()
+    active_urls = ParserZaku.objects.values_list('url', flat=True)
+    return JsonResponse(
+        _filter_job_items_to_active(job_status, 'url', active_urls),
+        safe=False,
+    )
 
 
 @csrf_exempt
@@ -174,12 +196,10 @@ def complete_zaku(request):
         list_id = request.POST.getlist('id_list[]')
         list_id = list(filter(None, list_id))
         for id_item in list_id:
-            queryset = ParserZaku.objects.filter(url=id_item)
-            add_delete = ParserZakuDelete.objects.create(
-                url=id_item,
-            )
-            item = queryset.first()
-            item.delete()
+            if not ParserZaku.objects.filter(url=id_item).exists():
+                continue
+            ParserZakuDelete.objects.get_or_create(url=id_item)
+            ParserZaku.objects.filter(url=id_item).delete()
         table = ParserZaku.objects.all()
         table_for_json = []
         for item in table:
@@ -203,11 +223,9 @@ def complete_zaku(request):
 def complete_all_zaku(request):
     """Функция для завершения парсинга данных с сайта zakupki."""
     if request.method == 'GET':
-        parser_zaku_all = ParserZaku.objects.all()
+        parser_zaku_all = list(ParserZaku.objects.all())
         for item in parser_zaku_all:
-            add_delete = ParserZakuDelete.objects.create(
-                url=item.url,
-            )
+            ParserZakuDelete.objects.get_or_create(url=item.url)
             item.delete()
         return JsonResponse('ok', safe=False)
 
@@ -314,7 +332,12 @@ def form_data_ice(request):
 
 def status_ice(request):
     """Возвращает текущий статус и прогресс фонового парсинга IceTrade."""
-    return JsonResponse(ice.get_job_status(), safe=False)
+    job_status = ice.get_job_status()
+    active_urls = ParserIce.objects.values_list('url', flat=True)
+    return JsonResponse(
+        _filter_job_items_to_active(job_status, 'url', active_urls),
+        safe=False,
+    )
 
 
 @csrf_exempt
@@ -347,9 +370,7 @@ def complete_ice(request):
         for id_item in list_id:
             queryset = ParserIce.objects.filter(url=id_item)
             if queryset.exists():
-                ParserIceDelete.objects.create(
-                    url=id_item,
-                )
+                ParserIceDelete.objects.get_or_create(url=id_item)
                 queryset.delete()
 
         table = ParserIce.objects.all()
@@ -377,15 +398,15 @@ def complete_ice(request):
 def complete_all_ice(request):
     """Функция для завершения парсинга данных с сайта icetrade."""
     if request.method == 'GET':
-        parser_ice_all = ParserIce.objects.all()
+        parser_ice_all = list(ParserIce.objects.all())
 
         # Переносим в удаленные
         for item in parser_ice_all:
-            ParserIceDelete.objects.create(
+            ParserIceDelete.objects.get_or_create(
                 url=item.url,
             )
 
-        parser_ice_all.delete()
+        ParserIce.objects.all().delete()
         return JsonResponse('ok', safe=False)
 
 # @csrf_exempt

@@ -151,6 +151,7 @@ $(document).ready(function() {
             updateSelectionButtons();
             if (jobPanel) {
                 jobPanel.resetSeenKeys(remainingIds);
+                jobPanel.ignoreKeys(id_list);
             }
         }
     });
@@ -176,12 +177,14 @@ $(document).ready(function() {
             updateSelectionButtons();
             if (jobPanel) {
                 jobPanel.resetSeenKeys(remainingIds);
+                jobPanel.ignoreKeys(id_list);
             }
         },
     });
   }
 
   function deleteAllFunction() {
+    const removedKeys = jobPanel ? Array.from(jobPanel.collectTableKeys()) : [];
     $.ajax({
         url: "/delete_all_butb/",
         type: "GET",
@@ -190,6 +193,7 @@ $(document).ready(function() {
             table.clear().draw();
             if (jobPanel) {
                 jobPanel.resetSeenKeys([]);
+                jobPanel.ignoreKeys(removedKeys);
             }
         }
     });

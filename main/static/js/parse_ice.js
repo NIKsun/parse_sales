@@ -285,11 +285,13 @@ $(document).ready(function() {
             table.draw();
             updateSelectionButtons();
             jobPanel.resetSeenKeys(remainingUrls);
+            jobPanel.ignoreKeys(id_list);
         }
     });
   }
 
   function deleteAllFunction() {
+    const removedKeys = Array.from(jobPanel.collectTableKeys());
     $.ajax({
         url: "/delete_all_ice/",
         type: "GET",
@@ -297,11 +299,13 @@ $(document).ready(function() {
         success: function(response) {
             table.clear().draw();
             jobPanel.resetSeenKeys([]);
+            jobPanel.ignoreKeys(removedKeys);
         }
     });
   }
 
   function completeFunctionAll(){
+    const removedKeys = Array.from(jobPanel.collectTableKeys());
     $.ajax({
         url: "/complete_all_ice/",
         type: "GET",
@@ -309,6 +313,7 @@ $(document).ready(function() {
         success: function(response) {
             table.clear().draw();
             jobPanel.resetSeenKeys([]);
+            jobPanel.ignoreKeys(removedKeys);
         }
     });
   }
